@@ -1,2 +1,2 @@
 certifi
-whl\pycurl_static_win-7.45.7-cp315-cp315t-win_amd64.whl
+pycurl

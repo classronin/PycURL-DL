@@ -1,20 +1,21 @@
 # core/scraper.py
 import re
 import pycurl
-import certifi
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlparse
 from typing import List, Set, Optional
 import config
+from core import curl_session
 
 
 class ImageExtractor(HTMLParser):
-    """解析HTML，提取图片URL，优先取<a>包裹的大图"""
+    """解析HTML，提取图片URL；prefer_large=True 时优先取<a>包裹的大图"""
 
-    def __init__(self, base_url: str, format_filter: Optional[str] = None):
+    def __init__(self, base_url: str, format_filter: Optional[str] = None, prefer_large: bool = True):
         super().__init__()
         self.base_url = base_url
         self.format_filter = format_filter.lower() if format_filter else None
+        self.prefer_large = prefer_large
         self.images: Set[str] = set()
         self._current_img_src = None
         self._current_img_srcset = None
@@ -29,15 +30,15 @@ class ImageExtractor(HTMLParser):
         elif tag == 'img':
             self._current_img_src = attrs_dict.get('src')
             self._current_img_srcset = attrs_dict.get('srcset')
-            # 优先判断是否有包裹的<a>
-            if self._parent_a_href and self._is_image_url(self._parent_a_href):
+            # 优先判断是否有包裹的<a>（-N / SCRAPE_PREFER_LARGE=False 时跳过）
+            if self.prefer_large and self._parent_a_href and self._is_image_url(self._parent_a_href):
                 # 使用<a>中的URL
                 full_url = urljoin(self.base_url, self._parent_a_href)
                 if self._match_format(full_url):
                     self.images.add(full_url)
             else:
-                # 处理srcset
-                if self._current_img_srcset:
+                # 大图优先模式下再看 srcset；-N 模式直接只取 src
+                if self.prefer_large and self._current_img_srcset:
                     best = self._best_from_srcset(self._current_img_srcset)
                     if best:
                         full_url = urljoin(self.base_url, best)
@@ -113,48 +114,46 @@ class ImageExtractor(HTMLParser):
         return None
 
 
-def fetch_html(url: str) -> Optional[str]:
-    """使用pycurl获取HTML内容"""
-    curl = pycurl.Curl()
+def fetch_html(url: str, _retry: bool = True) -> Optional[str]:
+    """使用pycurl获取HTML内容（自动 HTTP/2 + 解压）；遇 Cloudflare 校验自动过检重试一次"""
+    curl = curl_session.new_curl()
     try:
         curl.setopt(pycurl.URL, url)
-        curl.setopt(pycurl.USERAGENT, config.USER_AGENT)
-        curl.setopt(pycurl.FOLLOWLOCATION, 1)
-        curl.setopt(pycurl.CONNECTTIMEOUT, config.CONNECT_TIMEOUT)
-        curl.setopt(pycurl.TIMEOUT, config.TIMEOUT)
-        curl.setopt(pycurl.CAINFO, certifi.where())
-        curl.setopt(pycurl.VERBOSE, 0)
-        if config.PROXY:
-            curl.setopt(pycurl.PROXY, config.PROXY)
-            if config.PROXY_AUTH:
-                curl.setopt(pycurl.PROXYUSERPWD, config.PROXY_AUTH)
-        # 缓冲区收集数据
-        buffer = []
+        curl_session.prepare(curl, url)
+        # 先收字节再整体解码，避免多字节字符被分块切断
+        chunks = []
         def write_callback(data):
-            buffer.append(data.decode('utf-8', errors='ignore'))
+            chunks.append(data)
             return len(data)
         curl.setopt(pycurl.WRITEFUNCTION, write_callback)
         curl.perform()
         status = curl.getinfo(pycurl.RESPONSE_CODE)
         if status == 200:
-            return ''.join(buffer)
-        else:
-            return None
+            return b''.join(chunks).decode('utf-8', errors='ignore')
+        if status == 403 and _retry:
+            from core import cf_clearance
+            if cf_clearance.ensure_clearance(url):
+                return fetch_html(url, _retry=False)
+        return None
     except Exception:
         return None
     finally:
         curl.close()
 
 
-def scrape_images(page_url: str, format_filter: Optional[str] = None) -> List[str]:
+def scrape_images(page_url: str, format_filter: Optional[str] = None,
+                  prefer_large: Optional[bool] = None) -> List[str]:
     """
-    从网页提取图片URL列表，自动优先使用<a>包裹的大图。
+    从网页提取图片URL列表。
+    prefer_large=None 时取 config.SCRAPE_PREFER_LARGE；False 等价于命令行 -N。
     返回去重且符合格式的URL列表。
     """
+    if prefer_large is None:
+        prefer_large = getattr(config, 'SCRAPE_PREFER_LARGE', True)
     html = fetch_html(page_url)
     if not html:
         return []
-    parser = ImageExtractor(page_url, format_filter)
+    parser = ImageExtractor(page_url, format_filter, prefer_large=prefer_large)
     try:
         parser.feed(html)
     except Exception:

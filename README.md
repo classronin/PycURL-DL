@@ -1,30 +1,66 @@
-
 ### PycURL-DL
 
-基于 PycURL 的高性能图片批量下载工具，支持 GitHub 镜像加速、Referer 伪装，内含 Windows 免编译 DLL。
+基于 pycurl / libcurl 的下载器。一条下载路径、一个句柄、一个 `.part`，单文件与批量共用同一份规则，没有两套会各自漂移的实现。
+
+```
+c <URL>                          下载一个文件（默认行为）
+c <URL> 文件名                    下载并改名
+c <URL>[1-93].webp 目录           范围批量
+c -p <页面URL> [目录]             抓页面里的图
+c -m <URL>                        直链视频 / HLS
+c https://github.com/.../x.zip    自动套镜像，失败再直连
+```
+
+选项：`-o 目录` 输出目录（优先级最高）、`-c N` 并发、`--no-resume` 关闭续传、`-N` 抓图时取 `<img> src` 而不是 `<a>` 原图。
 
 ---
 
+## 结构
 
-网页图片批量下载功能简要：
-- 自动识别：URL不以常见文件扩展名结尾时，自动进入网页抓取模式
-- 命令格式：c.bat <URL> [目录名] [格式过滤]
-- 目录名：可选，省略时自动从URL路径末段生成
-- 格式过滤：可选，只能写图片扩展名（webp/jpg/png等），只下载该格式
-- 图片提取优先级：鼠标悬停的<a>链接（大图）> srcset最大尺寸 > src
+| 文件 | 职责 |
+|---|---|
+| `main.py` | 只做参数解析与路由（file / page / media / batch） |
+| `core/download.py` | 唯一的下载引擎：续传、416、Range 被忽略、Content-Disposition、校验和、重试 |
+| `core/concurrent.py` | 单文件多连接分段下载（Surge 式 Large chunks + HealthCheck），不可分段就回落 `download.py` |
+| `core/batch_downloader.py` | 批量入口：调用 `core/multi.py` 的单线程 CurlMulti 事件驱动 |
+| `core/multi.py` | 单线程 CurlMulti（perform+select+info_read）+ DNS 预解析 RESOLVE，一个 URL 一条 easy handle |
+| `core/curl_session.py` | 句柄工厂：连接级选项、请求头、Cookie、CF 通行证注入 |
+| `core/scraper.py` | 页面抓图（`<a>` 原图 > srcset 最大 > src） |
+| `core/media_downloader.py` | 直链视频与 HLS（分片合并，有 ffmpeg 就转 mp4） |
+| `core/cf_clearance.py` | 从 Firefox 的 cookies.sqlite 取 cf_clearance + 配套 UA |
+| `utils/` | 账本、路径、格式化、终端输出、Cookie 库、请求头 |
+
+账本（coreutils `SHA256SUMS` 格式）放在 `%LOCALAPPDATA%\PycURL-DL\ledger\<目录哈希>\`，**不落进下载目录**。重跑时先比 hash，一致就零请求跳过；没有记录的历史文件才退回容器标记 + 远端长度。
+
+---
+
+## 行为依据（不凭记忆）
+
+| 行为 | 出处 |
+|---|---|
+| 续传只发 Range，服务器回 200 说明忽略 Range，必须作废 `.part` | `docs/libcurl/opts/CURLOPT_RESUME_FROM.md` |
+| 416 = 请求起点超出资源长度，本地已不小于远端 | RFC 9110 §15.5.16 |
+| 停滞判死：`dlnow` 停涨超 `STALL_TIMEOUT` 由 XFERINFOFUNCTION 返回 1 即时中止 | `docs/libcurl/opts/CURLOPT_XFERINFOFUNCTION.md` |
+| 一线程一 easy handle 才允许并行，且必须 `NOSIGNAL=1` | `docs/libcurl/libcurl-thread.md` |
+| 批量走 multi 单线程多传输，select 型写法 = perform + select + info_read | `docs/libcurl/libcurl-multi.md` |
+| 无 c-ares/threaded-resolver 时 DNS 会阻塞 multi，用 RESOLVE 预填 DNS 缓存 | `docs/libcurl/libcurl-multi.md` BLOCKING、`CURLOPT_RESOLVE.md` |
+| 单文件分段：chunk=size/conn 取大块，慢段 <0.3×均值重启，无数据达阈值即掐 | Surge `docs/OPTIMIZATIONS.md`、`strategy/concurrent/{downloader,health}.go` |
+| Range 的 `X-Y` 是闭区间（`bytes=X-Y` 含两端） | `docs/libcurl/opts/CURLOPT_RANGE.md` |
+| 校验和账本行格式 `<hash><空格><空格或*><文件名>` | coreutils `src/cksum.c` |
 
 ---
 
 ## 安装
+
 ```
 git clone https://github.com/classronin/PycURL-DL
 cd PycURL-DL
-uv venv --python 3.15t
+uv venv
 uv pip install -r requirements.txt
 ```
 
+## C.bat（放进 PATH）
 
-## 外部调用脚本 C.bat 用作 PATH
 ```
 @echo off
 chcp 65001 >nul
@@ -33,163 +69,10 @@ uv run --project "%SCRIPTS%\PycURL-DL" "%SCRIPTS%\PycURL-DL\main.py" %*
 
 ---
 
-## 批量下载
-```
-c <URL>
-c https://images/pic[001-100].jpg            # 批量范围下载
-c https://images/pic[001-100].jpg 目录       # 批量范围下载 创建目录
-c https://images/pic[001-100].jpg "目录"     # 批量范围下载 创建目录
-```
+## 输出
 
-## 单文件下载
-```
-c <URL>
-c <URL> "重命名"
-c https://example.com/video.zip            # 下载单个文件：video.zip （无创建目录）
-c https://example.com/video.zip 重命名      # 下载单个文件并且重命名：重命名.zip
-c https://example.com/video.zip "重命名"    # 下载单个文件并且重命名：重命名.zip
-```
+单文件：`44.35KB/131.62KB  33.7% 42.16 KB/s`，结束行 `Done in 2.052s`（绿）/ `Done in 1m52s (1 failed)`（黄）/ `Failed in 1m2s`（红）。
 
-## 网页抓取
-```
-c <URL>
-c <URL> "重命名"
-c https://example.com/image            # 批量下载文件并创建目录：image
-c https://example.com/image  目录      # 批量下载文件并重命目录：目录
-c https://example.com/image  "目录"    # 批量下载文件并重命目录：目录
-```
+批量：`92/93  OK:92 Fail:1 Skip:0`，失败逐个一行 `Failed: <文件名>  (<原因>)`，原因来自 curl 错误码或 HTTP 状态。
 
-
-### 网页图片批量下载功能简要：
-- 自动识别：URL不以常见文件扩展名结尾时，自动进入网页抓取模式
-- 命令格式：c.bat <URL> [目录名] [格式过滤] [可选参数]
-- 目录名：可选，省略时自动从URL路径末段生成
-- 格式过滤：可选，只能写图片扩展名（webp/jpg/png等）
-
-
-- 图片提取优先级：默认 <a>包裹链接 > srcset最大尺寸 > src；使用 -N 后直接取 src
-- 示例：
-
-```
-c.bat https://xxx/images                    # 默认优先大图
-c.bat https://xxx/images "我的图像" webp -N  # 下载小图，只取webp
-c.bat https://xxx/images -N -c 8
-```
-
-- 可选参数：
-```
-	--output, -o <目录> 指定输出目录（优先级最高）
-	--concurrent, -c <数量> 并发线程数
-	--no-resume 禁用断点续传（仅单文件模式）
-	-N 禁用跟随大图（即直接下载<img>的小图，不优先取<a>包裹的链接）
-```
-
-
----
-
-## 可选参数
-```
---output, -o 指定输出目录
---concurrent, -c 临时覆盖并发数
-示例
-c "https://.../pic[1-10].jpg" -o "D:\downloads" -c 16
-```
-
----
-
-## 配置文件 config.py
-
-### 下载设置
-```
-# ========== 下载设置 ==========
-CONCURRENT = 32               # 并发任务数（建议 4~16）
-RESUME = True                 # 断点续传（True/False）
-LIMIT_RATE = 0                # 全局限速（字节/秒），0 表示不限速
-USER_AGENT = "Mozilla/5.0..." # 自定义 User-Agent
-```
-
-###  网页抓取模式：是否优先下载 <a> 包裹的大图
-```
-SCRAPE_PREFER_LARGE = True
-```
-
-### Cookie管理设置
-```
-ENABLE_COOKIE = True          # 是否启用Cookie管理（保持登录状态）
-COOKIE_AUTO_BACKUP = True     # 是否自动备份Cookie数据库
-COOKIE_EXPIRE_CHECK = True    # 是否自动清理过期的Cookie
-```
-
-### HTTP协议设置
-```
-ENABLE_HTTP2 = True           # 是否启用HTTP/2协议（下载更快）
-ENABLE_COMPRESSION = True     # 是否启用压缩支持（节省带宽）
-ENABLE_CUSTOM_HEADERS = True  # 是否启用自定义请求头
-```
-
-### DNS解析设置
-```
-ENABLE_DNS_CACHE = True       # 是否启用DNS缓存
-DNS_CACHE_TTL = 300           # DNS缓存生存时间（秒）
-```
-
-### 输出设置
-```
-OUTPUT_DIR = ""               # 默认输出目录（空 = 当前目录）
-NAMING = "flat"               # 文件命名方式：
-                              #   "flat"     - 所有文件平铺在输出目录
-                              #   "preserve" - 保持 URL 完整目录结构
-                              #   "levels"   - 保留 URL 最后 N 层目录
-DIR_LEVELS = 2                # 当 NAMING = "levels" 时，保留的层数
-```
-
-### 网络与重试
-```
-MAX_RETRIES = 3               # 失败重试次数
-CONNECT_TIMEOUT = 30          # 连接超时（秒）
-TIMEOUT = 60                  # 传输超时（秒）
-PROGRESS_INTERVAL = 1.0       # 进度刷新间隔（秒）
-OVERWRITE = False             # 是否覆盖已存在的完整文件
-```
-
-### GitHub 镜像（可选）
-```
-USE_GITHUB_MIRROR = True      # 对 github.com 链接自动添加镜像前缀
-GITHUB_MIRRORS = [            # 镜像列表，按顺序尝试
-    "https://gh-proxy.com/",
-    "https://ghfast.top/",
-]
-```
-
----
-
-## 新功能说明
-
-### Cookie管理
-- 自动保存和发送Cookie，保持登录状态
-- Cookie数据存储在`data/cookies.db`中
-- 自动备份到`data/cookies_backup.db`
-- 自动清理过期的Cookie
-- 对内存和性能影响极小
-
-### HTTP/2支持
-- 自动使用HTTP/2协议（如果服务器支持）
-- 下载速度更快
-- 不支持时自动降级到HTTP/1.1
-
-### 压缩支持
-- 自动处理压缩的响应
-- 节省带宽和时间
-- 大多数现代网站都支持
-
-### 自定义请求头
-- 内置常用请求头
-- 可绕过某些网站的限制
-- 通常不需要手动设置
-
-### DNS缓存
-- DNS解析结果会被缓存
-- 减少DNS查询次数
-- 提升下载速度
-
-
+时长格式：60 秒内保留毫秒，超过折成 `1m52s` / `1h2m5s` / `135d23h59m59s`。

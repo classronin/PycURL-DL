@@ -41,29 +41,27 @@ class FileHandler:
         return filename
     
     @staticmethod
-    def build_local_path(url: str, output_root: str, filename: str = None) -> Path:
+    def build_local_path(url: str, output_root: str) -> Path:
         """
         根据URL和输出目录构建本地文件路径
-
+        
         参数:
             url: URL地址
             output_root: 输出根目录
-            filename: 可选的文件名（用于重命名）
-
+            
         返回:
             Path: 本地文件路径
         """
         parsed = urlparse(url)
         url_path = unquote(parsed.path)
-
-        if filename:
-            ext = os.path.splitext(unquote(parsed.path))[1]
-            filename = FileHandler.sanitize_filename(filename + ext)
-            return Path(output_root) / filename
-
-        if not url_path or url_path.endswith('/'):
-            url_path += "index.html"
-
+        
+        # 尾部斜杠不代表"目录"：取最后一个非空段当文件名（真名稍后由 Content-Disposition 覆盖）
+        segments = [part for part in url_path.split('/') if part]
+        if not segments:
+            segments = ['index.html']
+        url_path = '/'.join(segments)
+        
+        # 提取文件名
         filename = os.path.basename(url_path)
         filename = FileHandler.sanitize_filename(filename)
         
@@ -127,61 +125,49 @@ class FileHandler:
         return file_path.exists() and file_path.is_file()
     
     @staticmethod
-    def get_file_extension(url: str) -> str:
+    def is_complete(file_path: Path):
         """
-        从URL中提取文件扩展名
-        
-        参数:
-            url: URL地址
-            
+        本地判断文件是否已经下载完整，零网络请求
+
+        依据容器自带的长度字段或结束标记：
+            WebP   RIFF 头里的 chunk size + 8 == 实际字节数
+            PNG    尾部有 IEND 块
+            JPEG   尾部有 FFD9 结束符
+            GIF    最后一个字节是 0x3B
+            ZIP    尾部有中央目录结束记录 PK\\x05\\x06
+
         返回:
-            str: 文件扩展名（包含点），如果没有则返回空字符串
+            True  完整
+            False 明显残缺（0 字节、长度不符、缺结束标记）
+            None  无法判断（未知格式），调用方自行决定
         """
-        parsed = urlparse(url)
-        path = unquote(parsed.path)
-        return os.path.splitext(path)[1].lower()
-    
-    @staticmethod
-    def is_image_file(url: str) -> bool:
-        """
-        判断URL是否指向图片文件
-        
-        参数:
-            url: URL地址
-            
-        返回:
-            bool: 是否为图片文件
-        """
-        ext = FileHandler.get_file_extension(url)
-        image_extensions = ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.svg', '.ico']
-        return ext in image_extensions
-    
-    @staticmethod
-    def get_unique_filename(file_path: Path) -> Path:
-        """
-        获取唯一的文件名，如果文件已存在则添加数字后缀
-        
-        参数:
-            file_path: 原始文件路径
-            
-        返回:
-            Path: 唯一的文件路径
-        """
-        if not FileHandler.file_exists(file_path):
-            return file_path
-        
-        # 文件已存在，添加数字后缀
-        counter = 1
-        stem = file_path.stem
-        suffix = file_path.suffix
-        parent = file_path.parent
-        
-        while True:
-            new_name = f"{stem}_{counter}{suffix}"
-            new_path = parent / new_name
-            if not FileHandler.file_exists(new_path):
-                return new_path
-            counter += 1
-            # 防止无限循环
-            if counter > 10000:
-                raise RuntimeError("无法生成唯一文件名")
+        try:
+            size = file_path.stat().st_size
+        except OSError:
+            return False
+        if size <= 0:
+            return False
+        try:
+            with open(file_path, 'rb') as f:
+                head = f.read(16)
+                if size >= 12 and head[:4] == b'RIFF' and head[8:12] == b'WEBP':
+                    declared = int.from_bytes(head[4:8], 'little') + 8
+                    return declared == size
+                if head[:8] == b'\x89PNG\r\n\x1a\n':
+                    f.seek(max(0, size - 12))
+                    return b'IEND' in f.read(12)
+                if head[:2] == b'\xff\xd8':
+                    f.seek(max(0, size - 2))
+                    if f.read(2) == b'\xff\xd9':
+                        return True
+                    f.seek(max(0, size - 64))
+                    return b'\xff\xd9' in f.read(64)
+                if head[:6] in (b'GIF87a', b'GIF89a'):
+                    f.seek(size - 1)
+                    return f.read(1) == b';'
+                if head[:4] == b'PK\x03\x04':
+                    f.seek(max(0, size - 65557))
+                    return b'PK\x05\x06' in f.read()
+        except OSError:
+            return None
+        return None

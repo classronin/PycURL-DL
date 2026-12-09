@@ -10,7 +10,7 @@ import time
 class CookieManager:
     """Cookie管理器，负责Cookie的存储、查询、备份和恢复"""
     
-    def __init__(self, db_path: str = None, backup_path: str = None):
+    def __init__(self, db_path: str = None, backup_path: str = None, auto_backup: bool = True):
         """初始化Cookie管理器"""
         if db_path is None:
             script_dir = Path(__file__).parent.parent
@@ -22,6 +22,7 @@ class CookieManager:
         
         self.db_path = Path(db_path)
         self.backup_path = Path(backup_path)
+        self.auto_backup = auto_backup
         self.lock = threading.Lock()
         
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -81,6 +82,8 @@ class CookieManager:
     
     def _backup_db(self):
         """备份数据库"""
+        if not self.auto_backup:
+            return
         try:
             if self.db_path.exists():
                 shutil.copy(self.db_path, self.backup_path)

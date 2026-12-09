@@ -9,6 +9,8 @@ import os
 # 建议：如果您有高速网络，可以设置为32-64；如果网络较慢，设置为8-16
 # 注意：设置过大的值可能会对服务器造成压力，导致您的IP被限制访问
 # 注意：此设置仅对批量模式有效
+BATCH_ENGINE = 'multi'
+BATCH_NOTIFY = True        # True = 用 CURLMOPT_NOTIFYFUNCTION 通知代替 info_read 轮询（curl>=8.17）   # 'thread' = 3.15t 每文件一线程（默认）；'multi' = 单线程 multi
 CONCURRENT = 32
 
 # ========== 网页抓取设置 ==========
@@ -95,6 +97,13 @@ ENABLE_HTTP2 = True
 # 注意：大多数现代网站都支持压缩
 ENABLE_COMPRESSION = True
 
+# ACCEPT_ENCODING: 声明支持的压缩算法
+# 说明：官方 pycurl wheel 内置 brotli 1.2.1，可以带 br；写 libcurl 不支持的算法会报错
+# 示例：
+#   "gzip, deflate, br" = 默认
+#   "gzip" = 只收 gzip
+ACCEPT_ENCODING = "gzip, deflate, br"
+
 # ENABLE_CUSTOM_HEADERS: 是否启用自定义请求头
 # 说明：启用后，可以使用自定义的HTTP请求头
 # 建议：保持为True，可以绕过某些网站的限制
@@ -114,28 +123,15 @@ ENABLE_DNS_CACHE = True
 # 注意：设置过大的值可能导致DNS更新不及时
 DNS_CACHE_TTL = 300
 
-# MAX_CONNECTS: 最大连接池大小
-# 说明：这个值决定了可以同时保持多少个与服务器的连接
-# 建议：保持默认值10，这已经足够大多数情况使用
-# 注意：增加此值可能会占用更多内存，但可以提高下载效率
+# MAX_CONNECTS: 单个句柄的连接池上限
+# 说明：批量模式每个线程复用一个句柄，这个值决定该句柄最多缓存几条连接
+# 建议：保持默认值10；线程数 × 该值就是进程级并发连接上限
 MAX_CONNECTS = 10
 
-# ENABLE_PIPELINING: 是否启用HTTP管道
-# 说明：启用后，可以在单个连接上发送多个请求，提高效率
-# 建议：保持为False，因为不是所有服务器都支持此功能
-# 注意：如果启用后下载出现问题，请将其设置为False
-ENABLE_PIPELINING = False
-
-# CHUNK_SIZE: 分块下载时的块大小
-# 说明：用于大文件的多线程下载，将文件分成多个块同时下载
-# 单位：字节（B）
-# 示例：
-#   0 = 不使用分块下载（默认）
-#   5 * 1024 * 1024 = 5MB（每个块5兆）
-#   10 * 1024 * 1024 = 10MB（每个块10兆）
-# 建议：保持默认值5MB，这已经足够大多数情况使用
-# 注意：分块下载可能会增加服务器负载，请谨慎使用
-CHUNK_SIZE = 5 * 1024 * 1024  # 5MB
+# BUFFERSIZE: 接收缓冲字节数（libcurl 默认 16KB）
+# 说明：写回调每次拿到这么大一块数据；调大减少回调次数与随机写的 lseek 系统调用。
+#       依据 Surge 的 worker_buffer_size 默认 512KB，这里对齐。
+BUFFERSIZE = 512 * 1024
 
 # ========== 输出设置 ==========
 # OUTPUT_DIR: 默认输出目录
@@ -175,25 +171,63 @@ DIR_LEVELS = 2
 
 # ========== 网络与重试 ==========
 # CONNECT_TIMEOUT: 连接超时时间
-# 说明：连接服务器时的最大等待时间（秒）
+# 说明：建立TCP连接时的最大等待时间（秒）
+# 实测：通往Cloudflare等线路会丢掉部分SYN包，靠TCP重传要4~17秒才连上，
+#       5~10秒的超时会把这类连接全部判死（表现为大量 ERR28）
 # 示例：
-#   5 = 5秒超时
-#   10 = 10秒超时（默认）
-#   30 = 30秒超时
-# 建议：保持默认值10秒，这已经足够大多数情况使用
-# 注意：如果网络较慢，可以适当增加此值
-CONNECT_TIMEOUT = 10
+#   10 = 10秒超时（线路好时够用）
+#   20 = 20秒超时（默认，可容忍2次SYN重传）
+#   30 = 30秒超时（链路很差时）
+CONNECT_TIMEOUT = 20
 
-# TIMEOUT: 整个下载操作的超时时间
-# 说明：从开始下载到完成的最大允许时间（秒）
+# TIMEOUT: 整个下载操作的总时长上限
+# 说明：0 = 不限制总时长（推荐），只靠下面的低速判定来掐死死连接
 # 示例：
-#   30 = 30秒超时
-#   60 = 60秒超时（默认）
-#   3600 = 1小时超时
-#   0 = 无限制
-# 建议：对于小文件，保持默认值60秒；对于大文件，建议设置为0或较大值
-# 注意：如果下载大文件，建议设置较大的值或0（无限制）
+#   0 = 不限制（默认）
+#   300 = 5分钟强制中断
+# 注意：设成非0会把大文件硬砍掉，不要用总时长控制超时
 TIMEOUT = 0
+
+# STALL_TIMEOUT: 停滞判死——从最后一次收到字节起，超过这个秒数就中止当前传输
+# 依据：docs/libcurl/opts/CURLOPT_XFERINFOFUNCTION.md
+#   - dlnow = "the number of bytes downloaded so far"：有下载 = dlnow 在涨；无下载 = dlnow 停住
+#   - 回调在无数据传输时约每秒一次："during slow periods like when nothing is being
+#     transferred it can slow down to about one call per second"
+#   - "Return 1 from this callback to make libcurl abort the transfer and return
+#     CURLE_ABORTED_BY_CALLBACK"：回调返回 1 就是即时中止，不需要平均速度或固定等待
+# 取 2 秒：回调约 1 次/秒，连续两次回调 dlnow 不涨（≈2 秒）即可确认连接停了，
+# 这是回调频率决定的最短可确认间隔；有数据时哪怕慢，dlnow 也在涨，不算死。
+# 单文件与批量共用（configure 全局）。
+STALL_TIMEOUT = 2
+
+# ========== 单文件分段下载（Surge 式 Large chunks + HealthCheck）==========
+# 依据：E:\source\github.com\SurgeDM\Surge 的 docs/OPTIMIZATIONS.md 与
+#       internal/config/settings.go 的默认值（min_chunk_size=2MiB、slow_worker_threshold=0.3、
+#       slow_worker_grace_period=5s、stall_timeout=3s）。
+# 说明：只对“从零开始的较大单文件”生效（批量模式与续传不经过这里）；服务器不支持 Range
+#       或文件太小会自动回落到单连接，无需手动切换。
+
+# ENABLE_SEGMENT_DOWNLOAD: 单文件是否启用多连接分段
+# True = 启用（默认）；False = 一律走单连接
+ENABLE_SEGMENT_DOWNLOAD = True
+
+# SEGMENT_CONNECTIONS: 单个文件最多用多少条连接分段
+# 建议 8；这是“单文件内部并行”，与批量模式的 CONCURRENT（文件间并行）是两个维度
+SEGMENT_CONNECTIONS = 8
+
+# MIN_CHUNK_SIZE: 单段最小字节数（Surge min_chunk_size 默认 2MiB）
+# 太小会让段数变多、Range 请求开销吃掉提速收益
+MIN_CHUNK_SIZE = 2 * 1024 * 1024
+
+# SEGMENT_MIN_SIZE: 文件小于这个字节数时不分段
+# 分段要先做一次 Range 探测，小文件单连接反而更快，所以设 4MiB 门槛
+SEGMENT_MIN_SIZE = 4 * 1024 * 1024
+
+# SLOW_WORKER_THRESHOLD: 某段速度低于均值×此比例就重启它（Surge slow_worker_threshold 默认 0.3）
+SLOW_WORKER_THRESHOLD = 0.3
+
+# SLOW_WORKER_GRACE: 段启动后多少秒内不做慢速判定，避免刚握手就被误杀（Surge 默认 5s）
+SLOW_WORKER_GRACE = 5
 
 # PROGRESS_INTERVAL: 进度条更新间隔
 # 说明：进度条刷新的时间间隔（秒）
@@ -250,6 +284,14 @@ PROXY_AUTH = ""
 # 注意：如果自动判断失败，可以手动指定代理类型
 PROXY_TYPE = ""
 
+# CUSTOM_DNS: 自定义域名 → IP 映射
+# 说明：写在这里的域名不再走系统DNS，直接通过 CURLOPT_RESOLVE 固定到指定IP（http/https 两个端口都会写）
+# 示例：
+#   {} = 不使用（默认）
+#   {"example.com": "93.184.216.34"} = example.com 固定走该IP
+# 注意：IP写错会直接连不上；域名大小写不敏感
+CUSTOM_DNS = {}
+
 # ========== GitHub 镜像队列 ==========
 # USE_GITHUB_MIRROR: 是否对GitHub链接使用镜像加速
 # 说明：启用后，GitHub文件的下载会通过镜像服务器进行，提高下载速度
@@ -270,18 +312,9 @@ USE_GITHUB_MIRROR = True
 # 注意：您可以添加或删除镜像，但请确保镜像服务器可靠
 GITHUB_MIRRORS = [
     "https://gh-proxy.com/",
+    "https://ghproxy.net/",
     "https://ghfast.top/",
 ]
-
-# MIRROR_TIMEOUT: 镜像服务器超时时间
-# 说明：连接镜像服务器的最大等待时间（秒）
-# 示例：
-#   3 = 3秒超时
-#   5 = 5秒超时（默认）
-#   10 = 10秒超时
-# 建议：保持默认值5秒，这已经足够大多数情况使用
-# 注意：如果网络较慢，可以适当增加此值
-MIRROR_TIMEOUT = 5
 
 # ENABLE_MIRROR_AUTO_SWITCH: 是否启用镜像自动切换
 # 说明：启用后，当一个镜像服务器失败时，会自动尝试下一个镜像
@@ -292,16 +325,15 @@ MIRROR_TIMEOUT = 5
 # 注意：如果所有镜像都失败，程序会尝试直接连接GitHub
 ENABLE_MIRROR_AUTO_SWITCH = True
 
-# ========== 高级优化 ==========
-# ENABLE_MIRROR_PING: 启动时是否测试镜像服务器速度
-# 说明：启用后，程序会在启动时测试所有镜像服务器的速度，并选择最快的一个
-# 可选值：
-#   True = 启用镜像测速
-#   False = 不启用镜像测速（默认）
-# 建议：保持为False，因为测速会增加启动时间
-# 注意：目前 main.py 已简化，暂不开启此功能
-ENABLE_MIRROR_PING = False
+# ========== HuggingFace 镜像 ==========
+# USE_HF_MIRROR: huggingface.co 是否替换为 hf-mirror.com（国内镜像）
+# 说明：hf-mirror.com 是 HuggingFace 的国内镜像，只换域名、路径不变
+USE_HF_MIRROR = True
 
+# HF_MIRROR_HOST: huggingface.co 替换成的镜像域名
+HF_MIRROR_HOST = "hf-mirror.com"
+
+# ========== 高级优化 ==========
 # OVERWRITE: 是否强制覆盖已存在文件
 # 说明：决定当文件已存在时的行为
 # 可选值：
@@ -313,6 +345,21 @@ ENABLE_MIRROR_PING = False
 # 建议：保持为False，这样可以节省时间和带宽
 # 注意：如果您需要确保文件是最新的，可以设置为True
 OVERWRITE = False
+
+# ========== Cloudflare 人机校验（cf_clearance）==========
+# ENABLE_CF_CLEARANCE: 被 Cloudflare 拦截时，是否自动复用 Firefox 里已有的通行 cookie
+# 说明：Firefox 的 cookie 是明文存在 cookies.sqlite 里的，直接读即可，不启动浏览器、不弹窗。
+#       要求：你平时用 Firefox 打开过那个站（一次就够），站点的 cf_clearance 存在浏览器里。
+#       cf_clearance 只对“签发给它时的 User-Agent”有效，所以程序会同时按 Firefox 版本拼出同一个 UA。
+# 可选值：
+#   True = 开启（默认）
+#   False = 关闭，遇到拦截只报告
+ENABLE_CF_CLEARANCE = True
+
+# ========== Cloudflare 落地边缘 ==========
+# CF_USER_AGENT: 手动指定 UA，留空则按 Firefox 版本自动生成
+# 说明：只有在“Firefox 升级后旧 cookie 还没刷新”或特殊 UA 时才需要手填
+CF_USER_AGENT = ""
 
 # ========== 下载模式说明 ==========
 # 程序现在支持两种完全独立的下载模式：

@@ -3,11 +3,9 @@ name = "PycURL-DL"
 version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
-requires-python = ">=3.15"
+requires-python = ">=3.12"
 dependencies = [
     "certifi>=2026.2.25",
-    "pycurl-static-win",
+    "pycurl",
 ]
 
-[tool.uv.sources]
-pycurl-static-win = { path = "whl/pycurl_static_win-7.45.7-cp315-cp315t-win_amd64.whl" }
