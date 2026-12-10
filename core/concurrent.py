@@ -26,6 +26,7 @@ import pycurl
 
 import config
 from core import curl_session
+from utils.url_utils import to_ascii
 from core.download import (_total_from_headers, _finish, _unlink,
                            _filename_from_disposition, Result)
 
@@ -86,18 +87,35 @@ def _probe(url):
 
     def on_header(line):
         text = line.decode('iso-8859-1', errors='ignore').strip()
-        if ':' in text:
+        if text[:5] == 'HTTP/':
+            parts = text.split()
+            headers.clear()                   # 只看最后一段响应头
+            if len(parts) >= 2 and parts[1].isdigit():
+                headers[':status'] = parts[1]
+        elif ':' in text:
             k, v = text.split(':', 1)
             headers[k.strip().lower()] = v.strip()
         return len(line)
 
+    def on_body(data):
+        # 头到手就能判，正文不必收：服务器可以不理会 `Range: 0-0` 回 200 + 整个文件，
+        # 慢链路上这一问能拖上百秒。返回的字节数与收到的不符，libcurl 就地掐断
+        # （`docs/libcurl/opts/CURLOPT_WRITEFUNCTION.md`）。3xx 那一跳的正文让它读完，
+        # 否则 libcurl 还没读到 `Location` 就被中止，探针会永远只看到 302。
+        if 300 <= int(headers.get(':status') or 0) < 400:
+            return len(data)
+        return 0
+
     try:
-        curl.setopt(pycurl.URL, url)
+        curl.setopt(pycurl.URL, to_ascii(url))
         curl.setopt(pycurl.RANGE, '0-0')
-        curl.setopt(pycurl.WRITEFUNCTION, lambda data: len(data))
+        curl.setopt(pycurl.WRITEFUNCTION, on_body)
         curl.setopt(pycurl.NOPROGRESS, 1)     # 探测不要进度条，configure 里是 0
         curl_session.prepare(curl, url, on_header=on_header)
-        curl.perform()
+        try:
+            curl.perform()
+        except pycurl.error:
+            pass                              # 掐断是我们自己干的，头和状态码都已收齐
         final_url = curl.getinfo(pycurl.EFFECTIVE_URL) or url
         if curl.getinfo(pycurl.RESPONSE_CODE) == 206:
             total = _total_from_headers(headers, 206, 0)
@@ -123,6 +141,7 @@ class _Segmented:
         self.handles = {}          # handle -> _Seg
         self.pending = list(self.segments)
         self.disposition = None
+        self.ctype = None
         self.max_restarts = max(0, int(config.MAX_RETRIES))
         self.threshold = float(getattr(config, 'SLOW_WORKER_THRESHOLD', 0.3))
         self.grace = float(getattr(config, 'SLOW_WORKER_GRACE', 5))
@@ -134,7 +153,7 @@ class _Segmented:
     def _start(self, seg):
         curl = pycurl.Curl()
         curl_session.configure(curl)
-        curl.setopt(pycurl.URL, self.url)
+        curl.setopt(pycurl.URL, to_ascii(self.url))
         curl.setopt(pycurl.RANGE, '%d-%d' % (seg.offset, seg.end - 1))
         curl.setopt(pycurl.XFERINFOFUNCTION, curl_session.stall_guard(config.STALL_TIMEOUT))
 
@@ -143,6 +162,11 @@ class _Segmented:
         def writer(data, seg=seg):
             # Windows 没有 os.pwrite；单线程 multi 里回调顺序执行，lseek+write 之间
             # 不会有其它回调插入，所以这样随机写是安全的。
+            # 文件在"第一个字节"那一刻才建：那时响应头已经到手，名字（Content-Disposition
+            # 或按 Content-Type 补的后缀）已经能定下来。
+            fd = self._ensure_fd()
+            if fd is None:
+                return -1
             try:
                 os.lseek(fd, seg.offset, os.SEEK_SET)
                 n = os.write(fd, data)
@@ -160,6 +184,8 @@ class _Segmented:
                 k = k.strip().lower()
                 if k == 'content-disposition' and self.disposition is None:
                     self.disposition = _filename_from_disposition(v)
+                elif k == 'content-type' and self.ctype is None:
+                    self.ctype = v.strip().lower()
             return len(line)
 
         curl_session.prepare(curl, self.url, on_header=on_header)
@@ -268,12 +294,24 @@ class _Segmented:
                 pass
             self.fd = None
 
+    def _ensure_fd(self):
+        """第一个字节到来时才建文件：名字用响应头定（真名优先，没后缀按 Content-Type 补）"""
+        if self.fd is None:
+            from utils.url_utils import named_path
+            from utils.file_handler import FileHandler
+            target = named_path(self.final, self.disposition, self.ctype)
+            FileHandler.ensure_directory(target)
+            if target != self.final:
+                self.final = target
+                self.path = target
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+            if hasattr(os, 'O_BINARY'):
+                flags |= os.O_BINARY
+            self.fd = os.open(str(self.path), flags, 0o644)
+        return self.fd
+
     def run(self):
         result = None
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-        if hasattr(os, 'O_BINARY'):
-            flags |= os.O_BINARY
-        self.fd = os.open(str(self.path), flags, 0o644)
         try:
             while True:
                 if self.stop is not None and self.stop.is_set():
@@ -296,7 +334,7 @@ class _Segmented:
 
             if result is None and not self.fallback and all(s.done for s in self.segments):
                 try:
-                    fsize = os.fstat(self.fd).st_size
+                    fsize = os.fstat(self.fd).st_size if self.fd is not None else -1
                 except OSError:
                     fsize = -1
                 if fsize == self.size:

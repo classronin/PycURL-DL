@@ -32,11 +32,17 @@ def expand_url_range(pattern: str):
 
 
 def candidate_urls(url: str):
-    """huggingface.co 换 hf-mirror.com；github.com 套镜像。镜像逐个试，直连放最后"""
+    """huggingface.co 换 hf-mirror.com；github.com 套镜像；blender release 走阿里云。镜像逐个试，直连放最后"""
     url = url.rstrip('/')
     if config.USE_HF_MIRROR and 'huggingface.co' in url:
         # hf-mirror.com 只换域名、路径不变
         return [url.replace('huggingface.co', config.HF_MIRROR_HOST), url]
+    if config.USE_BLENDER_MIRROR and url.startswith('https://download.blender.org/release/'):
+        # download.blender.org 是 Cloudflare managed challenge（不是 Range/镜像问题），
+        # 站点本身给不了裸连接；阿里云 mirror 是同一 release 树，路径多一段 /blender
+        mirrored = url.replace('https://download.blender.org/release/',
+                               config.BLENDER_MIRROR_ROOT + '/release/', 1)
+        return [mirrored, url]
     if not config.USE_GITHUB_MIRROR or 'github.com' not in url:
         return [url]
     stripped = url.replace('https://', '').replace('http://', '')
@@ -163,4 +169,6 @@ if __name__ == '__main__':
     try:
         sys.exit(main())
     except KeyboardInterrupt:
+        sys.stderr.write('\n')      # 进度行没有换行，补一个，别让 Abort 提示粘在进度后面
+        sys.stderr.flush()
         sys.exit(130)

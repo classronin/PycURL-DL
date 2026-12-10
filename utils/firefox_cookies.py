@@ -137,7 +137,10 @@ def user_agent(profile: str = None) -> str:
             continue
         for line in Path(ini).read_text(encoding='utf-8', errors='ignore').splitlines():
             if line.startswith('LastVersion='):
-                version = line.split('=', 1)[1].strip()
+                # LastVersion 的形状是 "162.0_20261202184225/20261202184225"
+                # （版本_构建号/构建号），UA 里只能出现 162.0。
+                # 带着下划线和构建号去拼 UA，cf_clearance 就不再配对（实测 booru 403 -> 206）。
+                version = line.split('=', 1)[1].strip().split('_')[0].split('/')[0]
                 break
         if version:
             break

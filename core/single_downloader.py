@@ -231,6 +231,7 @@ import pycurl
 
 import config
 from core import curl_session
+from utils.url_utils import to_ascii
 
 _TICK = 1.0          # 渲染节流：libcurl 自己的进度节流也是 1 秒（progress.c:531-534）
 
@@ -345,7 +346,7 @@ class Engine:
         # 真正让 11 条连接变成 1 条的是 multi 的多路复用默认值，已在 run() 里关掉。
         curl.setopt(pycurl.LOW_SPEED_LIMIT, self.low_speed_limit)
         curl.setopt(pycurl.LOW_SPEED_TIME, self.low_speed_time)
-        curl.setopt(pycurl.URL, self.url)
+        curl.setopt(pycurl.URL, to_ascii(self.url))
         curl.setopt(pycurl.WRITEFUNCTION, lambda data, s=slot: self._on_body(s, data))
         # 响应头必须自己看：Range 请求回了 200 就不能写正文（见 _on_header）
         curl_session.prepare(curl, self.url,
@@ -479,7 +480,7 @@ class Engine:
         curl = slot.curl
         try:
             curl.setopt(pycurl.RANGE, '%d-%d' % (start, end - 1))
-            curl.setopt(pycurl.URL, self.url)
+            curl.setopt(pycurl.URL, to_ascii(self.url))
             curl_session.prepare(curl, self.url)
             self.multi.add_handle(curl)
         except pycurl.error as exc:

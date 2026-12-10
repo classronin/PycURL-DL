@@ -13,6 +13,19 @@ BATCH_ENGINE = 'multi'
 BATCH_NOTIFY = True        # True = 用 CURLMOPT_NOTIFYFUNCTION 通知代替 info_read 轮询（curl>=8.17）   # 'thread' = 3.15t 每文件一线程（默认）；'multi' = 单线程 multi
 CONCURRENT = 32
 
+# ========== 整批空闲收尾（批量轴） ==========
+# BATCH_QUIET_SECONDS: 连续这么多秒"没有任何文件完成"，整批就收尾。
+# 说明：判据落在"整批完成数还在不在涨"，不落在单条连接上 ——
+#       libcurl 只给字节数与时间，"服务端收下请求却不回响应头"与"连接已死"在 API 层无法区分，
+#       所以单条判死总在赌一个窗口；批级判据只赌"这一批还有没有希望"，不误杀任何一条。
+#       收尾时已落盘的字节全部保留，下次同一条命令会把它们 Skip 掉继续。
+# 依据：docs/libcurl/opts/CURLOPT_LOW_SPEED_LIMIT.md（libcurl 只有平均速度/时间两个量）；
+#       60 这个数与 aria2 `-t, --timeout` 的默认值一致（aria2c.rst:362-365）。设 0 = 关闭。
+# 2026-12-10：批量已改为**单条**判死（`stall_guard(..., from_start=True)`，一个文件只活 STALL_TIMEOUT 秒），
+#       整批空闲这一层就不需要了，故置 0。要留作兜底再改成非 0 即可。
+BATCH_QUIET_SECONDS = 0
+
+
 # ========== 网页抓取设置 ==========
 # SCRAPE_PREFER_LARGE: 是否优先下载 <a> 包裹的大图（原图）
 # 说明：当抓取网页图片时，如果图片被 <a> 标签包裹（鼠标悬停会显示链接），
@@ -123,6 +136,25 @@ ENABLE_DNS_CACHE = True
 # 注意：设置过大的值可能导致DNS更新不及时
 DNS_CACHE_TTL = 300
 
+# DOH_URL: 用哪个解析器做名字解析（libcurl 自带 DNS-over-HTTPS）
+# 说明：这不是"要不要 DNS"，是"用谁的 DNS"。系统解析器与浏览器解析器给的答案不是同一个。
+# 依据：
+#   1. 本机火狐 prefs.js 里两行原文：
+#        user_pref("network.trr.mode", 2);
+#        user_pref("network.trr.uri", "https://mozilla.cloudflare-dns.com/dns-query");
+#      effect: 火狐不走系统解析器，把名字 POST 到上面这个 DoH 服务。
+#   2. curl 的官方选项 docs/libcurl/opts/CURLOPT_DOH_URL.md：
+#      "Pass in a pointer to a URL for the DoH server to use for name resolving"、
+#      "curl sends POST requests to the given DNS-over-HTTPS URL"。
+#   3. pycurl 已暴露 DOH_URL。
+# 注意：DoH 服务器自己的名字仍要用系统解析器找（同一份文档："To find the DoH server itself,
+#       which might be specified using a name, libcurl uses the default name lookup function"），
+#       必要时用 CUSTOM_DNS 给它钉地址。
+# 示例：
+#   "https://mozilla.cloudflare-dns.com/dns-query" = 与火狐同一条路（默认）
+#   "" = 不用 DoH，回到系统解析器
+DOH_URL = ""
+
 # MAX_CONNECTS: 单个句柄的连接池上限
 # 说明：批量模式每个线程复用一个句柄，这个值决定该句柄最多缓存几条连接
 # 建议：保持默认值10；线程数 × 该值就是进程级并发连接上限
@@ -199,6 +231,40 @@ TIMEOUT = 0
 # 这是回调频率决定的最短可确认间隔；有数据时哪怕慢，dlnow 也在涨，不算死。
 # 单文件与批量共用（configure 全局）。
 STALL_TIMEOUT = 2
+
+# SINGLE_STALL_TIMEOUT: 单文件轴的停滞窗口，和批量轴分开（两轴不共享阈值）
+# 为什么值得单独一个键：TCP 重传退避本身就是秒级。RFC 6298 的初始 RTO 是 1 秒，连丢就
+# 1→2→4→8 翻倍；Windows 的初始 RTO 是 300ms，退避序列 0.3/0.6/1.2/2.4/4.8/9.6。
+# 一条正在愈合的连接，字节间隔超过 2 秒是常态，2 秒秒表有误杀风险。
+# 但抬到 15 秒实测更糟（booru 那张 131KB：68 秒只到 5.4KB，然后 incomplete），
+# 说明这条链路上不是"愈合慢"，是真的没字节。所以默认值与 STALL_TIMEOUT 一致，
+# 先失败快、靠 RESUME_FROM 续起来；要放宽就改这里，不动批量轴。
+SINGLE_STALL_TIMEOUT = 2
+
+# ========== Cloudflare 边缘选择 ==========
+# ENABLE_CF_EDGE: 用 CURLOPT_RESOLVE 把域名钉到一条 RTT 更低的边缘地址
+# 依据：docs/libcurl/opts/CURLOPT_RESOLVE.md —— "This option effectively populates the DNS
+# cache with entries for the host+port pair"，只在进程内、只在 handle 上生效，
+# 不写 hosts、不改系统 DNS、不起服务。
+# 为什么：小文件的高延迟是 RTT 的乘法（booru 的 cf-ray 在 LAX，conn 0.24s / ttfb 1.80s），
+# 把边缘换近比给小文件多开连接更靠谱（aria2/Surge 都不给小文件分段）。
+# 为什么默认关：实测这台机器上把 booru 的地址钉死反而打死连接 ——
+#   不钉：conn 0.336s，PRIMARY_IP=104.21.58.170，通
+#   钉到同一个 104.21.58.170：curl 28 Connection timed out
+#   钉到另一个 A 记录 172.67.162.77：curl 28
+# 同一时刻 aliyun / cloudflare.com 钉 IP 都正常（0.008s / 0.241s），所以不是 RESOLVE 用法错，
+# 是这条出口对 booru 这个域名的直连行为特殊。默认关，要试就把下面打开并填 CF_EDGE_IPS。
+ENABLE_CF_EDGE = False
+
+# CF_EDGE_IPS: 额外候选地址。留空且 ENABLE_CF_EDGE=True 时不做任何探测（只剩站点自己的 A 记录，挑了等于没挑）
+# 想主动换边就往里填（同一 CF 边缘通常有多个 anycast 地址）
+CF_EDGE_IPS = []
+
+# CF_EDGE_MARGIN: 候选必须比基线快到这个比例才钉（0.75 = 快 25% 以上），钉错比不钉更糟
+CF_EDGE_MARGIN = 0.75
+
+# CF_EDGE_TIMEOUT: 单个候选的握手上限（秒）。全部候选在同一个 multi 里并行量，总耗时≈1 个 RTT
+CF_EDGE_TIMEOUT = 1.0
 
 # ========== 单文件分段下载（Surge 式 Large chunks + HealthCheck）==========
 # 依据：E:\source\github.com\SurgeDM\Surge 的 docs/OPTIMIZATIONS.md 与
@@ -333,6 +399,18 @@ USE_HF_MIRROR = True
 # HF_MIRROR_HOST: huggingface.co 替换成的镜像域名
 HF_MIRROR_HOST = "hf-mirror.com"
 
+# ========== Blender 镜像 ==========
+# USE_BLENDER_MIRROR: download.blender.org/release/* 是否改走 mirrors.aliyun.com/blender/release/*
+# 依据（实测 + 挑战页原文）：download.blender.org 由 Cloudflare managed challenge 保护
+# （挑战页 _cf_chl_opt 里 cType:'managed'、cvId:'3'），这一档不是 jschl 那种拼字符串的题，
+# 它要浏览器环境（DOM/WebCrypto/WASM）跑 CF 自己的 orchestrate 脚本才发 cf_clearance。
+# 裸 pycurl 即使注入浏览器缓存的 cf_clearance 也是 403（cookie 与出口 IP/UA 成对绑定）。
+# 阿里云镜像同一 release 树、支持 Range（206），实测 0.39s 拿到首字节。
+USE_BLENDER_MIRROR = True
+
+# BLENDER_MIRROR_ROOT: 镜像根，路径保持 /release/... 不变
+BLENDER_MIRROR_ROOT = "https://mirrors.aliyun.com/blender"
+
 # ========== 高级优化 ==========
 # OVERWRITE: 是否强制覆盖已存在文件
 # 说明：决定当文件已存在时的行为
@@ -345,6 +423,20 @@ HF_MIRROR_HOST = "hf-mirror.com"
 # 建议：保持为False，这样可以节省时间和带宽
 # 注意：如果您需要确保文件是最新的，可以设置为True
 OVERWRITE = False
+
+# ========== 浏览器指纹（curl_cffi / curl-impersonate）==========
+# IMPERSONATE: 单文件模式先换一身浏览器握手再连；空字符串 = 完全关，一切照旧
+# 说明：有些站的失败在握手阶段就结束了（HTTP 层根本没到），换地址、换分区都没用，
+#       能换的只剩 ClientHello 的固定组合，也就是 JA3 / Akamai 指纹。
+#       依据 curl_cffi 文档 docs/impersonate/fingerprint.rst:5-16 与 targets.rst:4-7：
+#       浏览器版本只在指纹变化时才新增目标，所以本机 Firefox 162 用 firefox160，
+#       再把自己的 UA 报成 162 —— 这是文档给的做法。
+#       注意 targets.rst:107-108：firefox160 没有 HTTP/3 指纹，只走 HTTP/2。
+#       faq.rst:78-83：这个库不改 JavaScript 指纹，要跑 JS 的人机校验它不解决。
+# 可选值：
+#   "firefox160" = 开启（默认，与你浏览器同一支）
+#   ""           = 关闭，全部走 pycurl 原来的路
+IMPERSONATE = "firefox160"
 
 # ========== Cloudflare 人机校验（cf_clearance）==========
 # ENABLE_CF_CLEARANCE: 被 Cloudflare 拦截时，是否自动复用 Firefox 里已有的通行 cookie

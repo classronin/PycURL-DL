@@ -60,11 +60,14 @@ class ProgressLine:
         self._t = time.time()
         self._bytes = 0
         self._wrote = 0.0
+        self._total = 0
         self.speed = 0.0
 
     def update(self, done: int, total: int) -> None:
         if done <= 0:
             return                      # 一个字节都没到（404 / 挑战页）不画，免得干扰错误信息
+        if total > 0:
+            self._total = total
         now = time.time()
         dt = now - self._t
         if dt >= 0.2:
@@ -85,6 +88,16 @@ class ProgressLine:
         sys.stderr.write('\r' + text + ' ' * pad)
         sys.stderr.flush()
         self._shown = len(text)
+
+    def final(self, done: int, total: int = 0) -> None:
+        """收尾强制补一帧：XFERINFO 在最后一个字节落地后就不再回调（文档：低速时约每秒一次），
+        屏幕会停在最后一个回调的帧上，于是出现 88.8% 就 Done。这里绕过节流再画一次满帧。"""
+        if total:
+            self._total = total
+        if done <= 0:
+            return
+        self._wrote = 0.0
+        self.update(done, self._total)
 
     def clear(self) -> None:
         if self._shown:

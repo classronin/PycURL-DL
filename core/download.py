@@ -28,6 +28,52 @@ import config
 from core import curl_session
 from utils import manifest
 from utils.file_handler import FileHandler
+from utils.url_utils import named_path, to_ascii
+
+
+class LazyWriter:
+    """写第一个字节时才建文件。
+
+    为什么要延迟：真名（`Content-Disposition`）与类型（`Content-Type`）都在响应头里，
+    而响应头一定早于正文。延迟到正文那一刻建文件，名字就已经是对的 ——
+    中断的下载也不会留下一个叫 `download` 的无后缀半成品。
+    """
+
+    __slots__ = ('base', 'owner', 'offset', 'fp')
+
+    def __init__(self, base, owner, offset=0):
+        self.base = base
+        self.owner = owner          # 带 disposition / ctype / path / final 的那个 Transfer
+        self.offset = offset
+        self.fp = None
+
+    def _open(self):
+        target = named_path(self.base, getattr(self.owner, 'disposition', None),
+                            getattr(self.owner, 'ctype', None))
+        if target != self.base:
+            FileHandler.ensure_directory(target)
+            self.owner.path = target
+            self.owner.final = target
+        mode = 'ab' if self.offset else 'wb'
+        self.fp = open(target, mode, buffering=1024 * 1024)
+        return self.fp
+
+    def write(self, data):
+        fp = self.fp or self._open()
+        return fp.write(data)
+
+    def close(self):
+        if self.fp is not None:
+            self.fp.close()
+            self.fp = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+from utils.url_utils import to_ascii
 
 Result = namedtuple('Result', 'ok reason skipped')
 
@@ -70,19 +116,35 @@ def remote_probe(url: str, start: int = 0):
 
     def on_header(line):
         text = line.decode('iso-8859-1', errors='ignore').strip()
-        if ':' in text:
+        if text[:5] == 'HTTP/':
+            parts = text.split()
+            headers.clear()                   # 只看最后一段响应头
+            if len(parts) >= 2 and parts[1].isdigit():
+                headers[':status'] = parts[1]
+        elif ':' in text:
             key, value = text.split(':', 1)
             headers[key.strip().lower()] = value.strip()
         return len(line)
 
+    def on_body(data):
+        # 头到手就能判了，正文不必收：服务器可以不理会 `Range: 0-0` 回 200 + 整个文件，
+        # 慢链路上这一问能拖上百秒。写回调返回的字节数与收到的不符，libcurl 就地掐断
+        # （`docs/libcurl/opts/CURLOPT_WRITEFUNCTION.md`）。3xx 那一跳的正文让它读完。
+        if 300 <= int(headers.get(':status') or 0) < 400:
+            return len(data)
+        return 0
+
     final_url = url
     try:
-        curl.setopt(pycurl.URL, url)
+        curl.setopt(pycurl.URL, to_ascii(url))
         curl.setopt(pycurl.RANGE, '%d-%d' % (start, start))
         curl.setopt(pycurl.NOPROGRESS, 1)     # 探测不要 libcurl 自带的进度表，它会往 stderr 画
-        curl.setopt(pycurl.WRITEFUNCTION, lambda data: len(data))
+        curl.setopt(pycurl.WRITEFUNCTION, on_body)
         curl_session.prepare(curl, url, on_header=on_header)
-        curl.perform()
+        try:
+            curl.perform()
+        except pycurl.error:
+            pass                              # 掐断是我们自己干的，头和状态码都已经收齐
         status = curl.getinfo(pycurl.RESPONSE_CODE)
         total = _total_from_headers(headers, status, start)
         final_url = curl.getinfo(pycurl.EFFECTIVE_URL) or url
@@ -337,6 +399,19 @@ def fetch(url: str, output_dir: str, filename: str = None, resume: bool = True,
     if _already_have(final, path, url):
         return Result(True, '', True)
 
+    # 换一身浏览器握手先试一趟；不成立就原路继续，盘上字节不动
+    if getattr(config, 'IMPERSONATE', ''):
+        from core import impersonate_fetch
+        outcome = impersonate_fetch.try_download(url, path, progress=progress, stop=stop)
+        if outcome is not None:
+            kind, disposition = outcome[0], outcome[1]
+            written = outcome[2] if len(outcome) > 2 else path
+            if kind == 'aborted':
+                return Result(False, 'aborted', False)
+            # written 已经是按响应头定好的名字；_finish 只做进度标记清理与记账
+            return _finish(written, written,
+                           _filename_from_disposition(disposition) if disposition else None, url)
+
     # 从零开始的新下载：先试 Surge 式多连接分段（Range 支持且文件够大才走，否则回落单连接）
     if getattr(config, 'ENABLE_SEGMENT_DOWNLOAD', True):
         if state_path(final).exists():
@@ -377,6 +452,8 @@ def fetch(url: str, output_dir: str, filename: str = None, resume: bool = True,
             t.headers[key] = value.strip()
             if key == 'content-disposition':
                 t.disposition = _filename_from_disposition(value)
+            elif key == 'content-type':
+                t.ctype = value.lower()
         return len(line)
 
     guard_holder = {}
@@ -398,20 +475,39 @@ def fetch(url: str, output_dir: str, filename: str = None, resume: bool = True,
             # 每次尝试重置心跳：dlnow 从本次传输重新计数，不能沿用上一次 attempt 的字节
             guard_holder['guard'] = curl_session.stall_guard(config.STALL_TIMEOUT)
             try:
-                curl.setopt(pycurl.URL, url)
+                curl.setopt(pycurl.URL, to_ascii(url))
                 curl.setopt(pycurl.RESUME_FROM, t.offset)
                 curl.setopt(pycurl.XFERINFOFUNCTION, on_progress)
                 curl_session.prepare(curl, url, on_header=on_header)
-                with open(path, 'ab' if t.offset else 'wb', buffering=1024 * 1024) as f:
-                    curl.setopt(pycurl.WRITEDATA, f)
-                    curl.perform()
+                writer = LazyWriter(path, t, t.offset)
+                def on_body(data, w=writer):
+                    # 3xx 的正文不是文件内容。libcurl 跟随时本应丢掉（`lib/http.c:2589-2600`
+                    # 的 `ignorebody`），但只有 `conn->bits.close` 那条是"读完头就断"，
+                    # 其余情况正文仍会喂到写回调：实测 302 的 892 字节 HTML 落在文件头，
+                    # 1GB 的成品整体错位。这里按当前跳的状态码决定写不写。
+                    if 300 <= int(t.headers.get(':status') or 0) < 400:
+                        return len(data)
+                    w.write(data)
+                    return len(data)
+                curl.setopt(pycurl.WRITEFUNCTION, on_body)
+                try:
+                    curl_session.drive(curl, stop)   # 不用 perform()：Ctrl+C 要能落地
+                finally:
+                    writer.close()
             except pycurl.error as exc:
                 code = exc.args[0] if exc.args else 0
                 t.last_reason = 'curl %s %s' % (code, exc.args[1] if len(exc.args) > 1 else '')
-                t.offset = FileHandler.get_file_size(path) if path.exists() else 0
-                if code == 1:
+                if stop is not None and stop.is_set():
                     return Result(False, 'aborted', False)
-                t.attempts_left -= 1
+                before = t.offset
+                t.offset = FileHandler.get_file_size(path) if path.exists() else 0
+                if t.offset > before:
+                    # 这一趟真的往前搬了字节：单文件轴是"持久"，续传的一段不该消耗重试梯子。
+                    # 写 max(attempts_left, 1) 就只剩一次机会，撞上超时便整单判 Failed
+                    # （111,708/134,775 那次的来源）。
+                    t.attempts_left = max_attempts
+                else:
+                    t.attempts_left -= 1
                 if t.attempts_left > 0:
                     time.sleep(retry_delay * (2 ** (max_attempts - t.attempts_left - 1)))
                 continue
@@ -422,6 +518,8 @@ def fetch(url: str, output_dir: str, filename: str = None, resume: bool = True,
 
             action = judge(t)
             if action == 'done':
+                if progress is not None and hasattr(progress, 'final'):
+                    progress.final(t.written)     # 末帧：不加这一下，屏幕停在最后一个回调的百分比
                 return _finish(t.path, t.final, t.disposition, url)
             if action == 'retry_clearance':
                 from core import cf_clearance
@@ -430,16 +528,27 @@ def fetch(url: str, output_dir: str, filename: str = None, resume: bool = True,
                     t.offset = 0
                     continue                      # 立刻重试，不退避
                 t.last_reason = 'Cloudflare challenge on %s, no clearance in Firefox' % host
-                return Result(False, t.last_reason, False)
+                return Result(False, _fail_reason(t), False)
             if action == 'retry':
                 if t.attempts_left > 0:
                     time.sleep(retry_delay * (2 ** (max_attempts - t.attempts_left - 1)))
                 continue
-            return Result(False, t.last_reason, False)
+            return Result(False, _fail_reason(t), False)
     finally:
         curl.close()
 
-    return Result(False, t.last_reason, False)
+    return Result(False, _fail_reason(t), False)
+
+
+def _fail_reason(t: Transfer) -> str:
+    """失败时要说清盘上还剩多少：只报 curl 28，看着像一字节没下到"""
+    kept = FileHandler.get_file_size(t.path) if t.path.exists() else 0
+    if kept <= 0:
+        return t.last_reason
+    total = t.total or 0
+    if total:
+        return '%s (kept %d/%d bytes, rerun to resume)' % (t.last_reason, kept, total)
+    return '%s (kept %d bytes, rerun to resume)' % (t.last_reason, kept)
 
 
 def _finish(path: Path, final: Path, disposition: str, url: str) -> Result:

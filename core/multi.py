@@ -27,8 +27,10 @@ import pycurl
 import config
 from core import curl_session, cf_clearance
 from core.download import (Transfer, judge, resolve_paths, _already_have,
-                           _filename_from_disposition, _finish, _unlink, Result)
+                           _filename_from_disposition, _finish, _unlink, Result,
+                           LazyWriter)
 from utils.file_handler import FileHandler
+from utils.url_utils import to_ascii
 
 class _Batch:
     def __init__(self, urls, output_dir, concurrent, stop):
@@ -45,6 +47,19 @@ class _Batch:
         self.total = len(urls)
         self.start = time.time()
         self._last_draw = 0.0
+        # 整批空闲判据：连续这么多秒"没有任何文件完成"，就收尾（批量=无情：不陪一个出口干等）。
+        # 为什么不落在单条连接上：libcurl 只给"已下载字节数"和"时间"两个量，
+        # "连接活着但服务端不回"与"连接已死"在 API 层没有区别（docs/libcurl/opts/CURLOPT_LOW_SPEED_*.md）。
+        # 但整批只有一个可观测事实：完成数还在不在涨。落在批级，就不会误杀某一条慢连接。
+        self.quiet_seconds = float(getattr(config, 'BATCH_QUIET_SECONDS', 0) or 0)
+        self._last_progress = time.time()
+        # 一条命令跑到底：一整轮走完时，如果这一轮比开始那轮多完成了文件，说明这个出口还在给，
+        # 就把这一轮失败的重新排队再来一轮；**一整轮零新增**才收尾。
+        # 这样不需要用户手工"再跑一次"，也不是靠猜一个巨大的窗口 —— 判据来自这一批自己的推进量。
+        self._parked = []          # 本轮判失败的传输，等下一轮复活
+        self._stalled = set()      # 被"无字节判死"掐掉的传输（收尸时据此判可重试）
+        self._pass_ok = 0          # 上一轮的完成数基线
+        self.passes = 0            # 实际跑了几轮（进日志/交底用）
 
         # 完成消息用通知回调告知，不再每轮 info_read 轮询。
         # 依据 docs/libcurl/opts/CURLMOPT_NOTIFYFUNCTION.md（Added-in 8.17.0）：
@@ -84,13 +99,24 @@ class _Batch:
         curl = pycurl.Curl()
         curl_session.configure(curl)
 
-        curl.setopt(pycurl.URL, t.url)
+        curl.setopt(pycurl.URL, to_ascii(t.url))
         curl.setopt(pycurl.RESUME_FROM, t.offset)
 
         # 停滞心跳：dlnow 停涨超过 STALL_TIMEOUT 秒 → 返回 1 让 libcurl 中止本 handle
-        guard = curl_session.stall_guard(config.STALL_TIMEOUT)
-        t.guard = guard
-        curl.setopt(pycurl.XFERINFOFUNCTION, guard)
+        # 批量轴从"发出去那一刻"就开表（from_start=True）：每个文件都小，一个文件只值这几秒。
+        # 速率是死的、并且已经超过 STALL_TIMEOUT，就判死让位给下一个，不陪它干等。
+        # 单文件轴不走这里（download.py 用的是 from_start=False，握手阶段不算停滞）。
+        guard = curl_session.stall_guard(config.STALL_TIMEOUT, from_start=True)
+
+        def _guard(dltotal, dlnow, ultotal, ulnow):
+            # 判死是"这一趟没成"，不是"这个文件没救"：标记下来，收尸时按可重试处理。
+            # Transfer 有 __slots__，不能挂自定义属性，所以标记放批次自己的集合里。
+            if guard(dltotal, dlnow, ultotal, ulnow) == 1:
+                self._stalled.add(t)
+                return 1
+            return 0
+        t.guard = _guard
+        curl.setopt(pycurl.XFERINFOFUNCTION, _guard)
 
         def on_header(line, _t=t):
             text = line.decode('iso-8859-1', errors='ignore').strip()
@@ -105,21 +131,27 @@ class _Batch:
                 _t.headers[key] = value.strip()
                 if key == 'content-disposition':
                     _t.disposition = _filename_from_disposition(value)
+                elif key == 'content-type':
+                    _t.ctype = value.lower()
             return len(line)
 
         curl_session.prepare(curl, t.url, on_header=on_header)
-        fp = open(t.path, 'ab' if t.offset else 'wb', buffering=1024 * 1024)
+        # 文件延迟到"第一个字节"才建：真名与类型都在响应头里，而响应头早于正文。
+        # 这样中断的下载在盘上也是正确的名字（不会留下叫 download 的无后缀半成品）。
+        fp = LazyWriter(t.path, t, t.offset)
         curl.setopt(pycurl.WRITEDATA, fp)
         self.multi.add_handle(curl)
         self.handles[curl] = (t, fp)
 
     def _finalize(self, t, result):
+        self._last_progress = time.time()
         if result.skipped:
             self.skipped += 1
         elif result.ok:
             self.ok += 1
         else:
             self.failed += 1
+            self._parked.append(t)
 
     def _requeue(self, t, backoff=True):
         if t.attempts_left > 0:
@@ -154,7 +186,16 @@ class _Batch:
                 t.last_reason = 'curl %s %s' % (code, msg)
                 t.offset = FileHandler.get_file_size(t.path) if t.path.exists() else 0
                 if code == 1:
-                    self._finalize(t, Result(False, 'aborted', False))
+                    # 停滞判死（guard 返回 1）不是终局：这一趟没拿到字节而已，扣一次尝试再排队。
+                    # 依据 pycurl/src/multi.c:1407 错误项是 (handle, code, msg)，code==1 即 CURLE_ABORTED_BY_CALLBACK，
+                    # 它分不清"我们自己的停滞判死"与"外部停止"，所以要在 guard 里打标记（t.stalled）。
+                    if t in self._stalled:
+                        self._stalled.discard(t)
+                        t.attempts_left -= 1
+                        t.last_reason = 'no data in %gs' % config.STALL_TIMEOUT
+                        self._requeue(t)
+                    else:
+                        self._finalize(t, Result(False, 'aborted', False))
                 else:
                     t.attempts_left -= 1
                     self._requeue(t)
@@ -217,6 +258,21 @@ class _Batch:
 
                 if not self.handles:
                     if not self.pending:
+                        # 一整轮走完。这一轮要是还在长（ok 比上一轮基线多），就把失败的放回去再来一轮；
+                        # 一整轮零新增，说明这个出口这一批已经给完了，收尾。
+                        if self._parked and self.ok > self._pass_ok:
+                            self._pass_ok = self.ok
+                            self.passes += 1
+                            for t in self._parked:
+                                t.attempts_left = self.max_attempts
+                                t.retry_after = 0.0
+                                t.offset = FileHandler.get_file_size(t.path) if t.path.exists() else 0
+                                t.last_reason = ''
+                                self.failed -= 1
+                                self.pending.append(t)
+                            self._parked = []
+                            self._draw()
+                            continue
                         break
                     earliest = min(t.retry_after for t in self.pending)
                     time.sleep(max(0.0, earliest - time.time()))
@@ -224,6 +280,10 @@ class _Batch:
 
                 _res, running = self.multi.perform()
                 self._draw()
+                # 整批空闲收尾：完成数已经 quiet_seconds 秒不动了，就不再陪它等。
+                # 已经落盘的字节留着，下次同一条命令会把它们 Skip 掉。
+                if self.quiet_seconds and time.time() - self._last_progress > self.quiet_seconds:
+                    break
                 # 只在“有通知”或“运行数与本机 handle 数不符”时收尸。
                 # 后者是兜底：perform() 返回的 running_handles 是 multi 内真正在跑的数量
                 # （curl_multi_perform.md: “number of still running transfers”），
