@@ -41,6 +41,10 @@ def pick_channel(url: str):
             or host == 'xhslink.com' or host.endswith('.xhslink.com'):
         from channels import xiaohongshu
         return xiaohongshu if xiaohongshu.is_xiaohongshu(url) else None
+    if host == 'douyin.com' or host.endswith('.douyin.com') \
+            or host == 'iesdouyin.com' or host.endswith('.iesdouyin.com'):
+        from channels import douyin
+        return douyin if douyin.is_douyin(url) else None
     return None
 
 

@@ -28,6 +28,7 @@ c https://github.com/.../x.zip    直连优先，镜像并发探测后做故障�
 | **Bilibili CDN 直链** | `*.bilivideo.com`、`*.bilivideo.cn`、`*.hdslb.com`，以及猫抓等插件复制的 `/upgcxcode/.../*.m4s`、`*.mp4` | 自动带上 `Referer: https://www.bilibili.com/video/`，解决 403 |
 | **微信视频号** | `weixin.qq.com/sph/...` 分享链接（或视频号短 ID） | 通过 `channels/wechat.py` 解析（公开接口 / 元宝线路），视频直链走统一 `fetch` |
 | **小红书** | `xiaohongshu.com` 笔记链接、`xhslink.com` 分享短链 | 通过 `channels/xiaohongshu.py` 解析；无水印视频/原图，登录态自动读 Firefox 缓存 |
+| **抖音** | `v.douyin.com` 分享短链、`douyin.com/video/...`、`iesdouyin.com/share/...` | 从 `DouYinChannelsParser` 复制为 `channels/douyin.py`：本地无头 Chromium+公开接口并发解析，选最高码率无水印 MP4；视频/图片下载统一走 `fetch` |
 
 ### 通用下载（不挑站点）
 
@@ -52,7 +53,6 @@ c https://github.com/.../x.zip    直连优先，镜像并发探测后做故障�
 - 需要登录的渠道（B 站高画质、小红书登录可见笔记等）：先在 Firefox 里登录，工具直接读缓存 Cookie。
 - 站点自身不支持分段/忽略 `Range`：自动回落单连接，不会写坏文件。
 
-
 ---
 
 ## 安装
@@ -72,9 +72,4 @@ uv pip install -r requirements.txt
 ```
 
 ---
-
-
-## 并行同名文件
-
-下载在写入第一个字节前就确定最终文件名，并在当前进程内存里占住（不落 `.claim` 锁文件）；同一进程内并行下载同名资源时第二个自动保存为 `name-2.ext`、`name-3.ext`，下载结束释放内存占位。跨进程不互斥（不常用，进程退出占位自动消失），不覆盖已有文件、不残留 `download` 无后缀半成品。
 

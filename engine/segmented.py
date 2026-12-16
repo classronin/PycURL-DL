@@ -374,6 +374,7 @@ class Engine:
                 final = lambda: self.progress.final(self.ctrl.done_bytes(), self.total)
             observer = ProgressObserver(tick, final=final).start()
         try:
+            self._prefetch_tail()
             self._build_slots()
             self._loop()
         finally:
@@ -411,6 +412,72 @@ class Engine:
                         f.truncate(self.total)
             except OSError:
                 pass
+
+    def _prefetch_tail(self):
+        """先取文件尾部一块（默认 2MiB），再让分段连接从头部开始。
+
+        非 faststart 的 MP4 把 moov atom 放在文件末尾；分段下载先预分配稀疏文件时，
+        如果用户中途 Ctrl+C，头里有 ftyp 但尾部全是零，播放器会直接报
+        unrecognized file format。尾部块先落盘并标进 bitfield，中断后文件至少带
+        完整 moov 容器，可以作为不完整视频被播放器识别/浏览；这些字节本来也要下，
+        不增加总下载量。
+        """
+        tail = int(getattr(config, 'SEGMENT_TAIL_PREFETCH', 2 * 1024 * 1024))
+        if tail <= 0 or self.total <= tail:
+            return
+        start = max(0, self.total - tail)
+        start = (start // BLOCK) * BLOCK
+        if start >= self.total:
+            return
+        # 尾部 block 已全部在 bitfield 里就不用重复请求（续传第二次进来）
+        first_block = start // BLOCK
+        if all(self.ctrl.has(i * BLOCK) for i in range(first_block, self.ctrl.bits)):
+            return
+        end = self.total
+        state = {'code': 0}
+        buf = bytearray()
+
+        def on_header(line):
+            text = line.decode('iso-8859-1', errors='ignore').strip()
+            if text[:5] == 'HTTP/':
+                parts = text.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    state['code'] = int(parts[1])
+            elif text == '' and state['code'] == 200:
+                return 0        # 服务器忽略 Range，不能把整文件收进来
+            return len(line)
+
+        def on_body(data):
+            if state['code'] != 206:
+                return 0
+            if len(buf) + len(data) > end - start:
+                return 0
+            buf.extend(data)
+            return len(data)
+
+        curl = curl_session.new_curl(with_progress=False, compress=False)
+        try:
+            curl.setopt(pycurl.URL, to_ascii(self.urls[0]))
+            curl.setopt(pycurl.RANGE, '%d-%d' % (start, end - 1))
+            curl.setopt(pycurl.WRITEFUNCTION, on_body)
+            curl_session.prepare(curl, self.urls[0], on_header=on_header)
+            curl.perform()
+        except pycurl.error:
+            return
+        finally:
+            try:
+                curl.close()
+            except Exception:
+                pass
+        if state['code'] != 206 or len(buf) != end - start:
+            return
+        try:
+            with open(self.path, 'r+b') as f:
+                f.seek(start)
+                f.write(buf)
+        except OSError:
+            return
+        self.ctrl.mark(start, end - start)
 
     def _build_slots(self):
         for i in range(self.workers):
@@ -953,4 +1020,5 @@ def _promote(path, final, url, total=0, disposition=None, ctype=None):
         pass
     name = filename_from_disposition(disposition) if disposition else None
     return finish(path, final, name, url, ctype=ctype)
+
 
