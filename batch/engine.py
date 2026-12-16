@@ -15,6 +15,7 @@
 #
 # 一个 URL、一个 easy handle、一个 目标文件；判定与落名复用 core/download.py 的 judge / _finish，
 # 批量与单文件共用同一条规则，不另起一套。
+import os
 import sys
 import threading
 import time
@@ -25,10 +26,16 @@ from urllib.parse import urlparse
 import pycurl
 
 import config
-from core import curl_session, cf_clearance
-from core.download import (Transfer, judge, resolve_paths, _already_have,
-                           _filename_from_disposition, _finish, _unlink, Result,
-                           LazyWriter)
+from result import Result
+from sources import apply as apply_source_rules
+from transport import curl_session, cf_clearance
+from delivery import (already_have as _already_have,
+                      filename_from_disposition as _filename_from_disposition,
+                      finish as _finish,
+                      resolve_paths, target_for as _target_for, unlink as _unlink)
+from batch.blocks import BLOCK, BlockMap, BatchWriter
+from fetch.transfer import Transfer, judge
+from transport.probe import total_from_headers
 from utils.file_handler import FileHandler
 from utils.url_utils import to_ascii
 
@@ -43,10 +50,12 @@ class _Batch:
 
         self.pending = deque()
         self.handles = {}          # easy handle -> (Transfer, file object)
+        self.reserved = set()      # 本批次内存占名（normcase 绝对路径），不落盘、不跨进程
+        self.assigned = set()      # 已分配过文件名的 Transfer（重试不再改名）
+        self.blocks = {}           # Transfer -> BlockMap（仅内存缺块表，不落盘）
         self.ok = self.failed = self.skipped = 0
         self.total = len(urls)
         self.start = time.time()
-        self._last_draw = 0.0
         # 整批空闲判据：连续这么多秒"没有任何文件完成"，就收尾（批量=无情：不陪一个出口干等）。
         # 为什么不落在单条连接上：libcurl 只给"已下载字节数"和"时间"两个量，
         # "连接活着但服务端不回"与"连接已死"在 API 层没有区别（docs/libcurl/opts/CURLOPT_LOW_SPEED_*.md）。
@@ -87,20 +96,36 @@ class _Batch:
         if getattr(config, 'OVERWRITE', False):
             _unlink(final)
             _unlink(path)
-        if _already_have(final, path, url):
+        if _already_have(final, path, url, fast=True):
             self.skipped += 1
             return
         offset = FileHandler.get_file_size(path) if path.exists() else 0
+        if offset:
+            aligned = (offset // BLOCK) * BLOCK
+            if aligned != offset:
+                try:
+                    os.truncate(path, aligned)
+                except OSError:
+                    aligned = 0
+            offset = aligned
         t = Transfer(url, final, path, offset, self.max_attempts)
         t.retry_after = 0.0
         self.pending.append(t)
 
     def _start(self, t):
+        bm = self.blocks.get(t)
+        if bm is None:
+            bm = BlockMap(initial_prefix=t.offset)
+            self.blocks[t] = bm
         curl = pycurl.Curl()
         curl_session.configure(curl)
 
         curl.setopt(pycurl.URL, to_ascii(t.url))
-        curl.setopt(pycurl.RESUME_FROM, t.offset)
+        # 用 CURLOPT_RANGE 而不是 CURLOPT_RESUME_FROM：后者在服务器忽略 Range 回 200 时
+        # 会报 CURLE_RANGE_ERROR 不收正文；CURLOPT_RANGE 文档明确允许服务器回整份 200，
+        # 由 BatchWriter 看到 200 后从 0 覆盖，已收到但不可对齐的残片不写坏文件。
+        if t.offset > 0:
+            curl.setopt(pycurl.RANGE, '%d-' % t.offset)
 
         # 停滞心跳：dlnow 停涨超过 STALL_TIMEOUT 秒 → 返回 1 让 libcurl 中止本 handle
         # 批量轴从"发出去那一刻"就开表（from_start=True）：每个文件都小，一个文件只值这几秒。
@@ -118,11 +143,15 @@ class _Batch:
         t.guard = _guard
         curl.setopt(pycurl.XFERINFOFUNCTION, _guard)
 
+        fp_box = [None]
+
         def on_header(line, _t=t):
             text = line.decode('iso-8859-1', errors='ignore').strip()
             if text[:5] == 'HTTP/':
                 parts = text.split()
                 _t.headers.clear()
+                _t.disposition = None
+                _t.ctype = ''
                 if len(parts) >= 2 and parts[1].isdigit():
                     _t.headers[':status'] = parts[1]
             elif ':' in text:
@@ -133,15 +162,59 @@ class _Batch:
                     _t.disposition = _filename_from_disposition(value)
                 elif key == 'content-type':
                     _t.ctype = value.lower()
+            elif text == '':
+                status = int(_t.headers.get(':status') or 0)
+                if 200 <= status < 300:
+                    if _t in self.assigned:
+                        _t.disposition = None
+                    else:
+                        desired = _target_for(_t.final, _t.disposition, _t.ctype)
+                        target = self._reserve_target(desired, _t.path)
+                        self.assigned.add(_t)
+                        _t.final = target
+                        _t.path = target
+                        _t.disposition = None
+                    bm = self.blocks.get(_t)
+                    total = total_from_headers(_t.headers, status, _t.offset)
+                    if bm is not None and total > 0:
+                        if bm.set_total(total):
+                            _t.offset = 0
+                    if fp_box[0] is not None:
+                        fp_box[0].base = _t.path
+                        fp_box[0].owner = _t
+                        fp_box[0].offset = _t.offset
             return len(line)
 
         curl_session.prepare(curl, t.url, on_header=on_header)
         # 文件延迟到"第一个字节"才建：真名与类型都在响应头里，而响应头早于正文。
-        # 这样中断的下载在盘上也是正确的名字（不会留下叫 download 的无后缀半成品）。
-        fp = LazyWriter(t.path, t, t.offset)
+        # 每写一段推进内存缺块表：超时被掐掉的已收完整块保留，重排队只补缺块。
+        fp = BatchWriter(t.path, t, t.offset, bm)
+        fp_box[0] = fp
         curl.setopt(pycurl.WRITEDATA, fp)
         self.multi.add_handle(curl)
         self.handles[curl] = (t, fp)
+
+    def _reserve_target(self, desired, own_path):
+        """批内并行同名避让：只在内存 set 里占名，不建 `.claim`、不做磁盘锁。
+
+        批量是单线程 multi 事件循环，所有响应头回调都在主循环里，内存 set 足够原子；
+        与单文件轴独立，单文件轴另有 delivery 的进程内内存占名（同样不落盘）。
+        """
+        desired = Path(desired)
+        FileHandler.ensure_directory(desired)
+        index = 1
+        while True:
+            if index == 1:
+                candidate = desired
+            else:
+                suffix = desired.suffix
+                stem = desired.stem if suffix else desired.name
+                candidate = desired.with_name('%s-%d%s' % (stem, index, suffix))
+            key = os.path.normcase(os.path.abspath(str(candidate)))
+            if key not in self.reserved and (not candidate.exists() or candidate == own_path):
+                self.reserved.add(key)
+                return candidate
+            index += 1
 
     def _finalize(self, t, result):
         self._last_progress = time.time()
@@ -152,6 +225,33 @@ class _Batch:
         else:
             self.failed += 1
             self._parked.append(t)
+        if result.ok or result.skipped:
+            self.blocks.pop(t, None)
+
+    def _sync_retry_offset(self, t):
+        """重排队前把续传点对齐到第一个缺块，并截掉不完整的尾巴块。"""
+        bm = self.blocks.get(t)
+        if bm is None or not bm.total:
+            t.offset = FileHandler.get_file_size(t.path) if t.path.exists() else 0
+            return
+        if not t.path.exists():
+            bm.restart()
+            t.offset = 0
+            return
+        off = bm.first_missing()
+        if off is None:
+            off = 0
+        try:
+            size = t.path.stat().st_size
+            if off > size:
+                bm.restart()
+                off = 0
+            if size != off:
+                os.truncate(t.path, off)
+        except OSError:
+            bm.restart()
+            off = 0
+        t.offset = off
 
     def _requeue(self, t, backoff=True):
         if t.attempts_left > 0:
@@ -160,6 +260,7 @@ class _Batch:
                 t.retry_after = time.time() + self.retry_delay * (2 ** (used - 1))
             else:
                 t.retry_after = 0.0
+            self._sync_retry_offset(t)
             self.pending.append(t)
         else:
             self._finalize(t, Result(False, t.last_reason, False))
@@ -185,10 +286,12 @@ class _Batch:
                 fp.close()
                 t.last_reason = 'curl %s %s' % (code, msg)
                 t.offset = FileHandler.get_file_size(t.path) if t.path.exists() else 0
-                if code == 1:
+                if code == pycurl.E_ABORTED_BY_CALLBACK:
                     # 停滞判死（guard 返回 1）不是终局：这一趟没拿到字节而已，扣一次尝试再排队。
-                    # 依据 pycurl/src/multi.c:1407 错误项是 (handle, code, msg)，code==1 即 CURLE_ABORTED_BY_CALLBACK，
-                    # 它分不清"我们自己的停滞判死"与"外部停止"，所以要在 guard 里打标记（t.stalled）。
+                    # 依据 pycurl/src/multi.c:1407 错误项是 (handle, code, msg)；
+                    # 守卫返回 1 时 libcurl 给 CURLE_ABORTED_BY_CALLBACK(42)，不是 1
+                    # （1 是 E_UNSUPPORTED_PROTOCOL）。该错误分不清"我们自己的停滞判死"与
+                    # "外部停止"，所以要在 guard 里打标记（self._stalled）。
                     if t in self._stalled:
                         self._stalled.discard(t)
                         t.attempts_left -= 1
@@ -197,6 +300,7 @@ class _Batch:
                     else:
                         self._finalize(t, Result(False, 'aborted', False))
                 else:
+                    self._stalled.discard(t)
                     t.attempts_left -= 1
                     self._requeue(t)
             if queued == 0:
@@ -205,7 +309,8 @@ class _Batch:
     def _decide(self, t):
         action = judge(t)
         if action == 'done':
-            self._finalize(t, _finish(t.path, t.final, t.disposition, t.url))
+            self._finalize(t, _finish(t.path, t.final, t.disposition, t.url, ctype=t.ctype,
+                                     record_manifest=False))
         elif action == 'retry_clearance':
             if cf_clearance.ensure_clearance(t.url, quiet=True):
                 _unlink(t.path)
@@ -219,15 +324,10 @@ class _Batch:
         else:
             self._finalize(t, Result(False, t.last_reason, False))
 
-    def _draw(self):
-        now = time.time()
-        if now - self._last_draw < 0.2:
-            return
-        self._last_draw = now
+    def _progress_text(self):
         done = self.ok + self.failed + self.skipped
-        sys.stderr.write('\r%d/%d  OK:%d Fail:%d Skip:%d' %
-                         (done, self.total, self.ok, self.failed, self.skipped))
-        sys.stderr.flush()
+        return '%d/%d  OK:%d Fail:%d Skip:%d' % (
+            done, self.total, self.ok, self.failed, self.skipped)
 
     def run(self):
         # 驱动用 perform()，依据 pycurl/src/multi.c:1111-1135 do_multi_perform：
@@ -243,6 +343,8 @@ class _Batch:
         #   3. pycurl 有 Python 版 socket 回调(M_SOCKETFUNCTION, multi.c:440-480)，
         #      但每个 socket 事件都要过一次 Python/GIL，比 perform() 一次 C 调用更贵。
         # 所以：驱动 = perform()，等 = select(1.0)（内部就是 fdset+select，1445-1472）。
+        from utils.console import LineObserver
+        observer = LineObserver(lambda final=False: self._progress_text(), interval=0.2).start()
         try:
             while True:
                 if self.stop is not None and self.stop.is_set():
@@ -266,12 +368,11 @@ class _Batch:
                             for t in self._parked:
                                 t.attempts_left = self.max_attempts
                                 t.retry_after = 0.0
-                                t.offset = FileHandler.get_file_size(t.path) if t.path.exists() else 0
+                                self._sync_retry_offset(t)
                                 t.last_reason = ''
                                 self.failed -= 1
                                 self.pending.append(t)
                             self._parked = []
-                            self._draw()
                             continue
                         break
                     earliest = min(t.retry_after for t in self.pending)
@@ -279,7 +380,6 @@ class _Batch:
                     continue
 
                 _res, running = self.multi.perform()
-                self._draw()
                 # 整批空闲收尾：完成数已经 quiet_seconds 秒不动了，就不再陪它等。
                 # 已经落盘的字节留着，下次同一条命令会把它们 Skip 掉。
                 if self.quiet_seconds and time.time() - self._last_progress > self.quiet_seconds:
@@ -293,9 +393,8 @@ class _Batch:
                     self._reap()
                 if self.handles:
                     self.multi.select(1.0)
-            self._last_draw = 0.0
-            self._draw()          # 收尾强制刷一次，别让最后几个完成数停在旧的一行
         finally:
+            observer.stop()
             for c, (t, fp) in list(self.handles.items()):
                 self.multi.remove_handle(c)
                 try:
@@ -304,8 +403,9 @@ class _Batch:
                     pass
                 c.close()
             self.multi.close()
-            sys.stderr.write('\n')
-            sys.stderr.flush()
+            self.reserved.clear()
+            self.assigned.clear()
+            self.blocks.clear()
 
         return self.ok, self.failed, self.skipped, time.time() - self.start
 
@@ -313,6 +413,8 @@ def download_many(urls, output_dir, concurrent=None, stop=None):
     """批量下载。默认走 3.15t 的每文件一线程；BATCH_ENGINE='multi' 可退回单线程 multi"""
     if not urls:
         return 0, 0, 0, 0.0
+    for url in urls:
+        apply_source_rules(url)
     output_dir = str(Path(output_dir).resolve())
     Path(output_dir).mkdir(parents=True, exist_ok=True)
     if str(getattr(config, 'BATCH_ENGINE', 'thread')).lower() == 'multi':

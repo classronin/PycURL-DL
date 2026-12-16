@@ -5,7 +5,7 @@ from html.parser import HTMLParser
 from urllib.parse import urljoin, urlparse
 from typing import List, Set, Optional
 import config
-from core import curl_session
+from transport import curl_session
 
 
 class ImageExtractor(HTMLParser):
@@ -131,7 +131,7 @@ def fetch_html(url: str, _retry: bool = True) -> Optional[str]:
         if status == 200:
             return b''.join(chunks).decode('utf-8', errors='ignore')
         if status == 403 and _retry:
-            from core import cf_clearance
+            from transport import cf_clearance
             if cf_clearance.ensure_clearance(url):
                 return fetch_html(url, _retry=False)
         return None

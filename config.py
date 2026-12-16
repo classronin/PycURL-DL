@@ -277,9 +277,12 @@ CF_EDGE_TIMEOUT = 1.0
 # True = 启用（默认）；False = 一律走单连接
 ENABLE_SEGMENT_DOWNLOAD = True
 
-# SEGMENT_CONNECTIONS: 单个文件最多用多少条连接分段
-# 建议 8；这是“单文件内部并行”，与批量模式的 CONCURRENT（文件间并行）是两个维度
-SEGMENT_CONNECTIONS = 8
+# SEGMENT_CONNECTIONS: 单个文件最多用多少条连接分段（上限，起步是 round(sqrt(sizeMB))）
+# 上限 16：Surge getInitialConnections 用 round(sqrt(sizeMB))，PerHostMax=64 / 默认
+# MaxConnectionsPerHost=32（internal/config/settings.go:212），226MB→15 条、126MB→11 条；
+# 硬写 8 会把 226MB 的 whl 压到 8 条（8→15 约是 2 倍差）。这是”单文件内部并行”，
+# 与批量模式的 CONCURRENT（文件间并行）是两个维度。
+SEGMENT_CONNECTIONS = 16
 
 # MIN_CHUNK_SIZE: 单段最小字节数（Surge min_chunk_size 默认 2MiB）
 # 太小会让段数变多、Range 请求开销吃掉提速收益

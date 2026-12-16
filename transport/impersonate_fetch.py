@@ -53,7 +53,7 @@ def _disp_name(value):
     """Content-Disposition 里的文件名（RFC 6266/5987 的 filename* 优先），交给 download 里那一份实现"""
     if not value:
         return None
-    from core.download import _filename_from_disposition
+    from delivery import filename_from_disposition as _filename_from_disposition
     return _filename_from_disposition(value)
 
 
@@ -80,7 +80,7 @@ def try_download(url, path, progress=None, stop=None):
         return None
 
     from curl_cffi import requests as creq
-    from core import curl_session
+    from transport import curl_session
     from utils import firefox_cookies
 
     # 只带站点覆盖头（Referer/Origin 之类）和 Cookie；Accept / Accept-Encoding 这些
@@ -101,6 +101,8 @@ def try_download(url, path, progress=None, stop=None):
     total = 0
     done = offset
     response = None
+    observer = None
+    written = target
     try:
         with creq.Session(impersonate=target,
                           timeout=(config.CONNECT_TIMEOUT, BIG_READ),
@@ -126,6 +128,21 @@ def try_download(url, path, progress=None, stop=None):
             target = named_path(path, _disp_name(disposition), response.headers.get('content-type'))
             written = target
             FileHandler.ensure_directory(target)
+            if progress is not None:
+                from utils.console import ProgressObserver
+
+                def _sample_progress(final=False):
+                    try:
+                        done_now = target.stat().st_size if target.exists() else 0
+                    except OSError:
+                        return
+                    if final and hasattr(progress, 'final'):
+                        progress.final(done_now, total or 0)
+                    else:
+                        progress.update(done_now, total or 0)
+
+                observer = ProgressObserver(
+                    _sample_progress, final=lambda: _sample_progress(True)).start()
             with open(target, mode, buffering=1024 * 1024) as handle:
                 for block in response.iter_content(chunk_size=65536):
                     if stop is not None and stop.is_set():
@@ -133,13 +150,12 @@ def try_download(url, path, progress=None, stop=None):
                     if block:
                         handle.write(block)
                         done += len(block)
-                        if progress is not None:
-                            progress.update(done, total or done)
     except Exception:
         # 握手还是不通、或者库自己报错：原路继续，盘上已有的字节不动
         return None
+    finally:
+        if observer is not None:
+            observer.stop()
 
-    if progress is not None and hasattr(progress, 'final'):
-        progress.final(done)
     disposition = response.headers.get('content-disposition') if response is not None else None
     return ('ok', disposition, written)

@@ -42,8 +42,8 @@ from urllib.parse import parse_qs, urlencode, urlparse
 import pycurl
 
 import config
-from core import curl_session
-from core.download import Result
+from transport import curl_session
+from result import Result
 from utils import firefox_cookies
 from utils.file_handler import FileHandler
 
@@ -377,7 +377,7 @@ def download(url: str, output_dir: str, filename: str = None, stop=None,
     if not pages:
         return Result(False, 'no page found', False)
 
-    from core.download import fetch
+    from fetch.download import fetch
 
     total = len(all_pages)
     failed = 0

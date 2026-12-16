@@ -1,11 +1,13 @@
 # utils/console.py - 终端着色（Windows 需先开启 VT 处理）
 import os
 import sys
+import threading
 import time
 
 from utils.fmt import format_elapsed, format_size, format_speed
 
 _checked = None
+_io_lock = threading.RLock()
 
 
 def ansi_ok() -> bool:
@@ -50,6 +52,14 @@ def yellow(text: str) -> str:
     return paint(text, '93')
 
 
+def orange(text: str) -> str:
+    return paint(text, '38;5;208')
+
+
+def cyan(text: str) -> str:
+    return paint(text, '96')
+
+
 class ProgressLine:
     """单文件进度行：唯一写入者，固定宽度补空格，避免残留字符拼出第二个百分比"""
 
@@ -80,13 +90,15 @@ class ProgressLine:
 
         done_str = format_size(done).replace(' ', '')
         if total > 0:
+            pct = min(100.0, done * 100.0 / total)
             text = '%s/%s  %.1f%% %s' % (done_str, format_size(total).replace(' ', ''),
-                                         done * 100.0 / total, format_speed(self.speed))
+                                         pct, format_speed(self.speed))
         else:
             text = '%s %s' % (done_str, format_speed(self.speed))
         pad = max(0, self._shown - len(text))
-        sys.stderr.write('\r' + text + ' ' * pad)
-        sys.stderr.flush()
+        with _io_lock:
+            sys.stderr.write('\r' + text + ' ' * pad)
+            sys.stderr.flush()
         self._shown = len(text)
 
     def final(self, done: int, total: int = 0) -> None:
@@ -101,20 +113,116 @@ class ProgressLine:
 
     def clear(self) -> None:
         if self._shown:
-            sys.stderr.write('\r' + ' ' * self._shown + '\r')
-            sys.stderr.flush()
+            with _io_lock:
+                sys.stderr.write('\r' + ' ' * self._shown + '\r')
+                sys.stderr.flush()
             self._shown = 0
 
     def finish(self) -> None:
         if self._shown:
-            sys.stderr.write('\n')
-            sys.stderr.flush()
+            with _io_lock:
+                sys.stderr.write('\n')
+                sys.stderr.flush()
             self._shown = 0
 
 
-def report(ok: bool, seconds: float, failed: int = 0) -> None:
+class ProgressObserver:
+    """旁路观察线程：下载主线程只在初始化调用 start()，热路径零接触。
+    tick 在观察线程里读共享事实（bitfield/文件大小）并调用 ProgressLine.update；
+    final 在退出前补最后一帧。stop() 会 join，保证之后主线程输出不与进度行交错。
+    """
+
+    def __init__(self, tick, final=None, interval: float = 0.1):
+        self._tick = tick
+        self._final = final
+        self._interval = max(0.02, float(interval))
+        self._stop = threading.Event()
+        self._thread = None
+
+    def start(self):
+        self._thread = threading.Thread(target=self._run, name='progress-observer', daemon=True)
+        self._thread.start()
+        return self
+
+    def _run(self):
+        while not self._stop.wait(self._interval):
+            try:
+                self._tick()
+            except Exception:
+                pass
+        try:
+            (self._final or self._tick)()
+        except Exception:
+            pass
+
+    def stop(self, timeout: float = 1.0):
+        self._stop.set()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+        self._thread = None
+
+
+class LineObserver:
+    """旁路线程：间隔调用 sample(final) 得到整行文本并负责 stderr 输出。
+    调用方主循环/回调里不出现任何进度计算或终端写入。
+    """
+
+    def __init__(self, sample, interval: float = 0.1):
+        self._sample = sample
+        self._interval = max(0.02, float(interval))
+        self._stop = threading.Event()
+        self._thread = None
+        self._shown = 0
+
+    def start(self):
+        self._thread = threading.Thread(target=self._run, name='line-observer', daemon=True)
+        self._thread.start()
+        return self
+
+    def _emit(self, final=False):
+        try:
+            text = self._sample(final)
+        except Exception:
+            return
+        if not text:
+            return
+        pad = max(0, self._shown - len(text))
+        with _io_lock:
+            sys.stderr.write('\r' + text + ' ' * pad)
+            sys.stderr.flush()
+        self._shown = len(text)
+
+    def _run(self):
+        while not self._stop.wait(self._interval):
+            self._emit(False)
+        self._emit(True)
+        if self._shown:
+            with _io_lock:
+                sys.stderr.write('\n')
+                sys.stderr.flush()
+            self._shown = 0
+
+    def stop(self, timeout: float = 1.0):
+        self._stop.set()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+        self._thread = None
+
+
+def paint_path(path: str) -> str:
+    """路径只给文件名上青色，目录部分保持默认白色"""
+    cut = max(path.rfind('\\'), path.rfind('/'))
+    if cut < 0:
+        return cyan(path)
+    return path[:cut + 1] + cyan(path[cut + 1:])
+
+
+def report(ok: bool, seconds: float, failed: int = 0, path: str = '') -> None:
     """统一的结束行：
     Done in 7.616s（绿，全部成功）/ Done in 112.969s (1 failed)（黄，部分成功）/ Failed in 7.616s（红，全失败）
+    成功且给了 path 时下一行输出文件绝对路径。
     """
     if ok and failed:
         label, tail = yellow('Done'), ' (%d failed)' % failed
@@ -122,5 +230,16 @@ def report(ok: bool, seconds: float, failed: int = 0) -> None:
         label, tail = green('Done'), ''
     else:
         label, tail = red('Failed'), ''
-    sys.stderr.write('%s in %s%s\n' % (label, format_elapsed(seconds), tail))
-    sys.stderr.flush()
+    if ok and not failed and path:
+        with _io_lock:
+            sys.stderr.write('%s\n' % paint_path(path))
+    with _io_lock:
+        sys.stderr.write('%s in %s%s\n' % (label, format_elapsed(seconds), tail))
+        sys.stderr.flush()
+
+
+def report_skip(path: str, seconds: float) -> None:
+    """文件已存在：橙色 SKIP + 用时 + 文件绝对路径"""
+    with _io_lock:
+        sys.stderr.write('%s\n[%s] %s\n' % (paint_path(path), orange('SKIP'), format_elapsed(seconds)))
+        sys.stderr.flush()

@@ -34,7 +34,7 @@ def _noop_progress(dltotal, dlnow, ultotal, ulnow):
 
 
 def configure(curl: pycurl.Curl, with_progress: bool = False,
-              connect_timeout: float = None) -> pycurl.Curl:
+              connect_timeout: float = None, compress: bool = True) -> pycurl.Curl:
     """给句柄套上统一配置：唯一一处设置连接级选项的地方
 
     connect_timeout: 只给批量轴用（config.CONNECT_TIMEOUT_BATCH）。
@@ -42,6 +42,11 @@ def configure(curl: pycurl.Curl, with_progress: bool = False,
     (DNS) and all protocol handshakes and negotiations until there is an established connection"
     —— 它就是为连接阶段设的预算，stall_guard 管不到这一段（那条只认 dlnow 停涨）。
     不给就用单文件轴的 config.CONNECT_TIMEOUT。
+
+    compress: 分段轴传 False。Surge 的 newConcurrentClient 设 `DisableCompression: true`
+    （internal/engine/concurrent/downloader.go:221，注释 "Files are usually already compressed"），
+    即 Range 请求根本不发 Accept-Encoding。curl 侧对应的是**不设** CURLOPT_ACCEPT_ENCODING：
+    一设，libcurl 就自己解压，字节数/偏移按解压后的流算，与 Range 的字节范围对不上。
     """
     curl.setopt(pycurl.USERAGENT, config.USER_AGENT)
     curl.setopt(pycurl.FOLLOWLOCATION, 1)
@@ -86,8 +91,9 @@ def configure(curl: pycurl.Curl, with_progress: bool = False,
         except (AttributeError, pycurl.error):
             pass
 
-    # 压缩：由 libcurl 解压，Python 侧拿到的是明文
-    if getattr(config, 'ENABLE_COMPRESSION', True):
+    # 压缩：由 libcurl 解压，Python 侧拿到的是明文。
+    # 分段轴（compress=False）不设这一项：Range 是按字节要的，服务端一压缩，偏移就全错。
+    if compress and getattr(config, 'ENABLE_COMPRESSION', True):
         try:
             curl.setopt(pycurl.ENCODING, getattr(config, 'ACCEPT_ENCODING', 'gzip, deflate, br'))
         except pycurl.error:
@@ -110,9 +116,9 @@ def configure(curl: pycurl.Curl, with_progress: bool = False,
     return curl
 
 
-def new_curl(with_progress: bool = False) -> pycurl.Curl:
+def new_curl(with_progress: bool = False, compress: bool = True) -> pycurl.Curl:
     """一次性句柄：用完由调用方 close()"""
-    return configure(pycurl.Curl(), with_progress=with_progress)
+    return configure(pycurl.Curl(), with_progress=with_progress, compress=compress)
 
 
 def stall_guard(timeout: float, from_start: bool = False):

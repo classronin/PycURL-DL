@@ -1,4 +1,4 @@
-# main.py - 命令行入口：只做参数解析和路由，下载全在 core/download.py
+# main.py - 唯一入口：只做参数解析、网址来源判断、按需分派
 import argparse
 import os
 import re
@@ -6,16 +6,13 @@ import sys
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 
 os.environ['PYTHONUNBUFFERED'] = '1'
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import config
-from core.batch_downloader import run_batch_downloads, set_stop_flag as set_batch_stop_flag
-from core.download import fetch
-from core.media_downloader import download_media, sniff
-from core.scraper import auto_folder_name, scrape_images
-from utils.console import ProgressLine, report
+from utils.console import ProgressLine, report, report_skip
 
 IMAGE_EXTS = {'jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'ico', 'svg'}
 
@@ -31,48 +28,42 @@ def expand_url_range(pattern: str):
             for i in range(int(start_str), int(end_str) + 1)]
 
 
-def candidate_urls(url: str):
-    """huggingface.co 换 hf-mirror.com；github.com 套镜像；blender release 走阿里云。镜像逐个试，直连放最后"""
-    url = url.rstrip('/')
-    if config.USE_HF_MIRROR and 'huggingface.co' in url:
-        # hf-mirror.com 只换域名、路径不变
-        return [url.replace('huggingface.co', config.HF_MIRROR_HOST), url]
-    if config.USE_BLENDER_MIRROR and url.startswith('https://download.blender.org/release/'):
-        # download.blender.org 是 Cloudflare managed challenge（不是 Range/镜像问题），
-        # 站点本身给不了裸连接；阿里云 mirror 是同一 release 树，路径多一段 /blender
-        mirrored = url.replace('https://download.blender.org/release/',
-                               config.BLENDER_MIRROR_ROOT + '/release/', 1)
-        return [mirrored, url]
-    if not config.USE_GITHUB_MIRROR or 'github.com' not in url:
-        return [url]
-    stripped = url.replace('https://', '').replace('http://', '')
-    urls = []
-    for mirror in config.GITHUB_MIRRORS:
-        # gh-proxy.com 的形状是 https://gh-proxy.com/github.com/...，其余是 https://镜像/https://github.com/...
-        urls.append(mirror + (stripped if 'gh-proxy.com' in mirror else url))
-    urls.append(url)
-    return urls
+def pick_channel(url: str):
+    """按域名先筛一遍再懒加载对应渠道模块；不是渠道就返回 None"""
+    host = (urlparse(url if '://' in url else 'https://' + url).hostname or '').lower()
+    if host.endswith('bilibili.com') or host.endswith('b23.tv') or host.endswith('bilibili.tv'):
+        from channels import bilibili
+        return bilibili if bilibili.is_bilibili(url) else None
+    if host == 'weixin.qq.com' or not host:
+        from channels import wechat
+        return wechat if wechat.is_wechat_channels(url) else None
+    if host == 'xiaohongshu.com' or host.endswith('.xiaohongshu.com') \
+            or host == 'xhslink.com' or host.endswith('.xhslink.com'):
+        from channels import xiaohongshu
+        return xiaohongshu if xiaohongshu.is_xiaohongshu(url) else None
+    return None
 
 
-def download_with_mirrors(url: str, output_dir: str, filename: str, resume: bool, stop) -> bool:
-    """单文件下载：镜像逐个试，第一个成功就停；失败原因只在最后报一次"""
-    candidates = candidate_urls(url)
-    bar = ProgressLine()
-    ok = False
-    reason = ''
+def run_channel(mod, url: str, output_dir: str, filename: str, stop, started: float) -> int:
+    name = mod.__name__.rsplit('.', 1)[-1]
+    if name == 'bilibili':
+        print('Reading bilibili: %s' % mod.display_url(url), file=sys.stderr)
+    elif name == 'wechat':
+        print('Resolving wechat channel: %s' % url, file=sys.stderr)
     try:
-        for candidate in candidates:
-            result = fetch(candidate, output_dir, filename=filename, resume=resume,
-                           progress=bar, stop=stop)
-            if result.ok:
-                ok = True
-                break
-            reason = result.reason
-    finally:
-        bar.finish()
-    if not ok and reason:
-        print('Failed: %s' % reason, file=sys.stderr)
-    return ok
+        result = mod.download(url, output_dir, filename=filename, stop=stop,
+                              progress_factory=ProgressLine)
+    except Exception as exc:
+        if type(exc).__name__ != 'ChannelsError':
+            raise
+        print('Failed: %s' % exc, file=sys.stderr)
+        report(False, time.time() - started)
+        return 1
+    if not result.ok:
+        print('Failed: %s' % result.reason, file=sys.stderr)
+    report(result.ok, time.time() - started)
+    return 0 if result.ok else 1
+
 
 
 def main() -> int:
@@ -105,34 +96,33 @@ def main() -> int:
     extra_dir = named if (page_mode or is_range) else None
     extra_name = None if (page_mode or is_range) else named
 
-    out_dir = args.output or extra_dir or (auto_folder_name(args.url) if page_mode else '.')
-    output_dir = str(Path(out_dir).resolve())
+    out_dir = args.output or extra_dir
+    if not out_dir and page_mode:
+        from scraper.scraper import auto_folder_name
+        out_dir = auto_folder_name(args.url)
+    output_dir = str(Path(out_dir or '.').resolve())
     Path(output_dir).mkdir(parents=True, exist_ok=True)
 
     stop = threading.Event()
     resume = not args.no_resume
     started = time.time()
 
-    # B 站：单链接走 core/bilibili.py（API + 本项目 fetch 引擎 + Firefox cookie）
+    # 渠道：按域名预筛 → 懒加载对应模块 → 统一 Result
     if not (is_range or page_mode or media_mode):
-        from core.bilibili import is_bilibili
-        if is_bilibili(urls[0]):
-            from core import bilibili
-            print('Reading bilibili: %s' % bilibili.display_url(urls[0]), file=sys.stderr)
-            result = bilibili.download(urls[0], output_dir, filename=extra_name,
-                                       stop=stop, progress_factory=ProgressLine)
-            if not result.ok:
-                print('Failed: %s' % result.reason, file=sys.stderr)
-            report(result.ok, time.time() - started)
-            return 0 if result.ok else 1
+        mod = pick_channel(urls[0])
+        if mod is not None:
+            return run_channel(mod, urls[0], output_dir, extra_name, stop, started)
 
     if media_mode:
+        from media.downloader import download_media
         print('Inspecting media: %s' % urls[0], file=sys.stderr)
         ok = download_media(urls[0], output_dir, filename=extra_name, stop_event=stop, resume=resume)
         report(ok, time.time() - started)
         return 0 if ok else 1
 
     if page_mode:
+        from media.downloader import sniff, download_media
+        from scraper.scraper import scrape_images
         info = sniff(urls[0])
         if info['kind'] in ('video', 'hls'):
             print('Detected %s, downloading video' % (info['content_type'] or 'media stream'), file=sys.stderr)
@@ -142,27 +132,37 @@ def main() -> int:
         if info['kind'] != 'html':
             print('Not a web page (%s), downloading as a file' % (info['content_type'] or 'unknown type'),
                   file=sys.stderr)
-            ok = download_with_mirrors(info['final_url'], output_dir, extra_name, resume, stop)
-            report(ok, time.time() - started)
-            return 0 if ok else 1
+            from fetch.download import download_file
+            res = download_file(info['final_url'], output_dir, extra_name, resume, stop)
+            if res.skipped:
+                report_skip(res.path, time.time() - started)
+                return 0
+            report(res.ok, time.time() - started, path=res.path)
+            return 0 if res.ok else 1
         print('Analyzing page: %s' % urls[0], file=sys.stderr)
         image_urls = scrape_images(urls[0], format_filter, prefer_large=not args.no_large)
         if not image_urls:
             print('No images found.', file=sys.stderr)
             return 0
         print("Found %d images, downloading to '%s'" % (len(image_urls), output_dir), file=sys.stderr)
+        from batch.downloader import run_batch_downloads, set_stop_flag as set_batch_stop_flag
         set_batch_stop_flag(stop)
         run_batch_downloads(image_urls, output_dir, args.concurrent)
         return 0
 
     if is_range:
+        from batch.downloader import run_batch_downloads, set_stop_flag as set_batch_stop_flag
         set_batch_stop_flag(stop)
         run_batch_downloads(urls, output_dir, args.concurrent)
         return 0
 
-    ok = download_with_mirrors(urls[0], output_dir, extra_name, resume, stop)
-    report(ok, time.time() - started)
-    return 0 if ok else 1
+    from fetch.download import download_file
+    res = download_file(urls[0], output_dir, extra_name, resume, stop)
+    if res.skipped:
+        report_skip(res.path, time.time() - started)
+        return 0
+    report(res.ok, time.time() - started, path=res.path)
+    return 0 if res.ok else 1
 
 
 if __name__ == '__main__':

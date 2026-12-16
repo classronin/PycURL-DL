@@ -4,7 +4,7 @@
 # 判定与落名复用 core/download.py（judge / _finish），单文件与批量共用同一条规则。
 import threading
 
-from core.multi import download_many
+from batch.engine import download_many
 from utils.console import report
 
 _stop_flag = None

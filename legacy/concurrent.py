@@ -1,15 +1,14 @@
-# core/concurrent.py - 单文件多连接分段下载（Surge 式 Large chunks + HealthCheck）
+# core/concurrent.py - 单文件多连接分段下载（参考 Surge 的并发引擎，不是照抄界面）
 #
-# 依据（E:/source/github.com/SurgeDM/Surge）：
-#   docs/OPTIMIZATIONS.md
-#     - Large chunks：单文件按连接数切成大段，每连接只下 fileSize/numWorkers 字节，
-#       保证每条连接又大又高效，这是它榨干带宽的核心。
-#     - HealthCheck：先算所有 worker 的平均速度，某 worker 速度 < 0.3 x 均值就重启它，
-#       赌它换到更快的服务器通路；另有绝对停滞检测（无数据达 StallTimeout 就掐）。
-#     - StealWork：空闲 worker 偷慢 worker 的剩余工作。
-#   internal/strategy/concurrent/downloader.go  calculateChunkSize / createTasks
-#   internal/strategy/concurrent/health.go      checkWorkerHealth（stall + slow 两段式）
-#   internal/strategy/concurrent/worker.go      StealWork 拆分
+# 依据（E:/GitHub/我的仓库/Surge，只读）——真实路径是 internal/engine/concurrent/，
+# 以前文档里写的 internal/strategy/concurrent/ 和 docs/OPTIMIZATIONS.md 都不存在，已订正：
+#   - Large chunks：单文件按连接数切成大段，每连接只下 fileSize/numWorkers 字节。
+#   - HealthCheck：先算所有 worker 的平均速度，某 worker 速度 < 0.3 x 均值就重启它；
+#     另有绝对停滞检测（无数据达 StallTimeout 就掐）。
+#   - StealWork：空闲 worker 偷慢 worker 的剩余工作。
+#   internal/engine/concurrent/downloader.go  calculateChunkSize / createTasks
+#   internal/engine/concurrent/health.go      checkWorkerHealth（stall + slow 两段式）
+#   internal/engine/concurrent/worker.go      StealWork 拆分
 #   internal/config/settings.go                 默认值：min_chunk_size=2MiB、
 #       slow_worker_threshold=0.3、slow_worker_grace_period=5s、stall_timeout=3s
 #
@@ -25,10 +24,12 @@ import time
 import pycurl
 
 import config
-from core import curl_session
+from result import Result
+from transport import curl_session
+from transport.probe import total_from_headers as _total_from_headers
 from utils.url_utils import to_ascii
-from core.download import (_total_from_headers, _finish, _unlink,
-                           _filename_from_disposition, Result)
+from delivery import (finish as _finish, unlink as _unlink,
+                      filename_from_disposition as _filename_from_disposition)
 
 
 class _Seg:

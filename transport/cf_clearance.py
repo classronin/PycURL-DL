@@ -7,7 +7,7 @@ import threading
 from urllib.parse import urlparse
 
 import config
-from core import curl_session
+from transport import curl_session
 from utils import firefox_cookies
 
 _lock = threading.Lock()

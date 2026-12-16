@@ -1,5 +1,5 @@
 # core/single_downloader.py - 单文件模式：高速且持久
-# 结构照 Surge internal/strategy/concurrent：InitialConnectionCount 起步、
+# 结构照 Surge internal/engine/concurrent：InitialConnectionCount 起步、
 # chunks 按 block 切、StealWork 偷尾部、Health 看 LastActivity；
 # 持久化按 aria2 control file 的 bitfield 语义（只存"哪些 16KiB 已落盘"，不存 URL）。
 # 判死用 libcurl 自己的 LOW_SPEED_LIMIT/LOW_SPEED_TIME（lib/progress.c:130-169），
@@ -36,7 +36,9 @@ import os
 import struct
 
 MAGIC = b'PCDL'
-VERSION = 1
+# v2：旧版 mark() 会把"部分写入"的 16KiB block 标成完成（连接在 block 中间断开
+# 就会留下永远不补的零字节）。版本号加一，让盘上已有的旧 .pcdl 一律作废重下。
+VERSION = 2
 BLOCK = 16384            # 16KiB，与 aria2 的 piece bitfield 一致
 _HDR = struct.Struct('>4sIQII')
 _ALIGN = 4096            # Range 端点对齐，与 Surge types.AlignSize 一致
@@ -109,18 +111,37 @@ class Control:
 
     # ---------- 事实读写 ----------
 
-    def mark(self, offset, length):
-        """把 [offset, offset+length) 标为已落盘。首尾按 block 取整覆盖。"""
-        if length <= 0 or self.bits == 0:
+    def set_block(self, index):
+        """把一个 16KiB block 标为已完整落盘"""
+        if index < 0 or index >= self.bits:
             return
-        start = max(0, int(offset) // self.block)
-        end = min(self.bits, (int(offset) + int(length) + self.block - 1) // self.block)
-        for i in range(start, end):
-            self.field[i >> 3] |= (1 << (i & 7))
+        self.field[index >> 3] |= (1 << (index & 7))
         self._dirty = True
         import time
         if not self._dirty_since:
             self._dirty_since = time.monotonic()
+
+    def mark(self, offset, length):
+        """把 [offset, offset+length) 内**完整覆盖**的 block 标为已落盘。
+
+        不能把部分写入的 block 标成完成：block 是 bitfield 的最小事实单位，
+        标了就被当作"这 16KiB 已经落盘"，下次续传/调度不会再碰它 ——
+        中间尚未写入的字节就永远是稀疏文件里的零（zip 里表现为某个文件 CRC 错）。
+        """
+        if length <= 0 or self.bits == 0:
+            return
+        begin = max(0, int(offset))
+        end = int(offset) + int(length)
+        # 第一个起点 >= begin 的 block
+        i = (begin + self.block - 1) // self.block
+        while i < self.bits:
+            b_start = i * self.block
+            b_end = min(self.total, b_start + self.block)
+            if b_start >= begin and b_end <= end:
+                self.set_block(i)
+                i += 1
+            else:
+                break
 
     def has(self, offset):
         i = int(offset) // self.block
@@ -138,7 +159,11 @@ class Control:
         return True
 
     def done_bytes(self):
-        return sum(self._popcount(b) for b in self.field) * self.block
+        # 最后一个 block 可能不足 16KiB：按 bit 数乘 block 会多算，必须封顶到 total
+        if self.total <= 0:
+            return 0
+        done_bits = int.from_bytes(self.field, 'big').bit_count()
+        return min(self.total, done_bits * self.block)
 
     @staticmethod
     def _popcount(b):
@@ -179,6 +204,10 @@ class Control:
                 h[0] = max(0, h[0] - pad)
                 if h[1] - h[0] < span:
                     h[1] = min(self.total, h[0] + span)
+                # 扩展后的洞必须仍落在 block 边界上：调度器按 block 粒度记账，
+                # 非对齐起点会让"这个 block 是否写完整"无法由 bitfield 判断。
+                h[0] = (h[0] // self.block) * self.block
+                h[1] = min(self.total, ((h[1] + self.block - 1) // self.block) * self.block)
         return [(s, e) for s, e in out if e > s]
 
 
@@ -198,7 +227,7 @@ def control_path(part_path):
 #
 # 本文件只用四份源码里已经定义好的机制，不自造判据：
 #
-# 1) 并发数 —— Surge internal/strategy/concurrent/downloader.go:82-137
+# 1) 并发数 —— Surge internal/engine/concurrent/downloader.go:63-106
 #    InitialConnectionCount = round(sqrt(sizeMB))，上限由配置卡住。
 #    126.71MB → 11 条。硬写 16/24 会让镜像站排队（实测 6~8 条 25 秒拿不到一个字节）。
 #
@@ -230,16 +259,20 @@ import time
 import pycurl
 
 import config
-from core import curl_session
+from transport import curl_session
 from utils.url_utils import to_ascii
 
-_TICK = 1.0          # 渲染节流：libcurl 自己的进度节流也是 1 秒（progress.c:531-534）
+# 进度显示由 utils.console.ProgressObserver 旁路线程读 bitfield 完成，
+# 不挂在 _loop / XFERINFO 回调上（见 D62）。
 
 
 class _Slot:
     """一条常驻连接 + 自己的文件句柄。句柄复用时只换 Range，连接池与 TLS 会话留着"""
 
-    __slots__ = ('index', 'curl', 'fh', 'active', 'start', 'end', 'pos', 'stop_at', 'buffer')
+    __slots__ = ('index', 'curl', 'fh', 'active', 'start', 'end', 'pos', 'stop_at',
+                 'buffer', 'marked', 'url_idx', 'hedged', 'hedge_target', 'task_start',
+                 'window_start', 'window_bytes', 'speed', 'last_activity', 'cancelled',
+                 'force_fresh')
 
     def __init__(self, index):
         self.index = index
@@ -251,6 +284,17 @@ class _Slot:
         self.pos = 0
         self.stop_at = 0
         self.buffer = bytearray()
+        self.marked = 0
+        self.url_idx = 0
+        self.hedged = False
+        self.hedge_target = None
+        self.task_start = 0.0
+        self.window_start = 0.0
+        self.window_bytes = 0
+        self.speed = 0.0
+        self.last_activity = 0.0
+        self.cancelled = False
+        self.force_fresh = False      # 健康检查/失败后下一次必须换一条新 TCP（不复用被限速的连接）
 
 
 class _Abort(Exception):
@@ -259,20 +303,37 @@ class _Abort(Exception):
 
 class Engine:
     def __init__(self, url, final, path, total, workers, progress=None, stop=None,
-                 low_speed_limit=None, low_speed_time=None):
+                 low_speed_limit=None, low_speed_time=None, urls=None):
         self.url = url
+        # 故障转移列表（原始地址/镜像的跳转后真实地址，按探测确认的优先级）：
+        # Surge downloader.go:482-495 workerMirrors = primary + activeMirrors，
+        # 失败/被 HealthCheck 取消的 worker 轮转到下一个（worker.go:117-119, worker.go:55）。
+        self.urls = list(dict.fromkeys(u for u in (urls or [url]) if u))
         self.final = final
         self.path = path
         self.total = int(total)
         self.workers = max(1, int(workers))
         self.progress = progress
         self.stop = stop
-        # 单连接在 100Mbps / 11 路下的期望约 1MB/s，取 1/32 作为"停滞"门限；
-        # 15 秒只够挪 480KB，短于最小块 2MB，所以它只在"真的不动"时成立。
+        # HealthCheck 参数（Surge internal/config/settings.go:218-227 的默认值；
+        # config.py 已有同名项 SLOW_WORKER_THRESHOLD=0.3 / SLOW_WORKER_GRACE=5 /
+        # SPEED_SMOOTHING=0.3）。
+        self.slow_threshold = float(getattr(config, 'SLOW_WORKER_THRESHOLD', 0.3))
+        self.slow_grace = float(getattr(config, 'SLOW_WORKER_GRACE', 5))
+        self.speed_alpha = float(getattr(config, 'SPEED_SMOOTHING', 0.3))
+        self.stall_timeout = float(low_speed_time if low_speed_time is not None
+                                   else getattr(config, 'SEGMENT_LOW_SPEED_TIME', 3))
+        # 判死对齐 Surge 的 StallTimeout（internal/config/settings.go:226 = 3s）："无数据 3 秒"。
+        # curl 侧对应 LOW_SPEED_LIMIT/LOW_SPEED_TIME，语义是"连续 low_speed_time 秒内
+        # **平均速率**低于 low_speed_limit 就 abort"（docs/libcurl/opts/CURLOPT_LOW_SPEED_LIMIT.md；
+        # 实现 lib/progress.c:130-169 pgrs_speedcheck，速率一回升就清零重计）。
+        # 所以 limit 取 1KB/s（≈"这 3 秒几乎没有字节"），time 取 3s（Surge 的 StallTimeout）。
+        # 不取 32KB/s/15s：长距离源站单连接常态只有 8~46KB/s，32KB/s 会把"慢但活着"的
+        # 连接全部误杀，杀完重连，进度停在原地 —— 那就是"轮流中砍死"的一个来源。
         self.low_speed_limit = int(low_speed_limit if low_speed_limit is not None
-                                   else getattr(config, 'SEGMENT_LOW_SPEED_LIMIT', 32 * 1024))
+                                   else getattr(config, 'SEGMENT_LOW_SPEED_LIMIT', 1024))
         self.low_speed_time = int(low_speed_time if low_speed_time is not None
-                                  else getattr(config, 'SEGMENT_LOW_SPEED_TIME', 15))
+                                  else getattr(config, 'SEGMENT_LOW_SPEED_TIME', 3))
         self.min_chunk = int(getattr(config, 'MIN_CHUNK_SIZE', 2 * 1024 * 1024))
         self.ctrl = Control(control_path(path), self.total)
         self.slots = []
@@ -280,8 +341,9 @@ class Engine:
         self.failures = 0
         self.max_failures = max(4, int(getattr(config, 'MAX_RETRIES', 3)) * self.workers * 2)
         self.reason = ''
-        self._last_render = 0.0
-        self._last_done = 0
+        self._last_health = 0.0
+        self._session_start = time.monotonic()
+        self._session_start_done = 0
         self._spin = 0
         self._ignored_range = 0
 
@@ -301,16 +363,34 @@ class Engine:
             self.multi.setopt(pycurl.M_PIPELINING, pycurl.PIPE_NOTHING)
         except (AttributeError, pycurl.error):
             pass
+        self._session_start = time.monotonic()
+        self._session_start_done = self.ctrl.done_bytes()
+        observer = None
+        if self.progress is not None:
+            from utils.console import ProgressObserver
+            tick = lambda: self.progress.update(self.ctrl.done_bytes(), self.total)
+            final = None
+            if hasattr(self.progress, 'final'):
+                final = lambda: self.progress.final(self.ctrl.done_bytes(), self.total)
+            observer = ProgressObserver(tick, final=final).start()
         try:
             self._build_slots()
             self._loop()
         finally:
+            # 进度观察线程先停：它在主线程之外只读 bitfield，不影响下载热路径
+            if observer is not None:
+                observer.stop()
+            # Ctrl+C 是 KeyboardInterrupt（BaseException，不是 Exception），会从
+            # _loop 直接抛上来，跳过 run() 末尾的收尾语句。所以"把 bitfield 落盘"
+            # 必须放在 finally：否则 Ctrl+C 时 .pcdl 没写盘，下次重跑当"新下载"
+            # 从头再来 —— 这正是"断续没了"的根因。
+            # 先保数据、再关连接：teardown 任何一步再抛都不影响已落盘的 bitfield。
+            if not self.ctrl.done:
+                self.ctrl.close()
             self._teardown()
         if self.ctrl.done:
-            self.ctrl.close()
             self.ctrl.unlink()
             return True
-        self.ctrl.close()
         return False
 
     def holes(self, min_span=None):
@@ -335,21 +415,26 @@ class Engine:
     def _build_slots(self):
         for i in range(self.workers):
             slot = _Slot(i)
+            # Surge worker.go:26-27：initial mirror assignment round-robin by worker ID
+            slot.url_idx = i % len(self.urls)
             slot.curl = self._new_handle(slot)
             self.slots.append(slot)
 
     def _new_handle(self, slot):
-        curl = curl_session.new_curl()
+        # compress=False：Range 请求不发 Accept-Encoding，照 Surge 的 DisableCompression: true
+        # （internal/engine/concurrent/downloader.go:221）。字节偏移必须按原始字节流算。
+        curl = curl_session.new_curl(compress=False)
         curl.setopt(pycurl.NOPROGRESS, 1)        # 进度不走回调，走 bitfield
-        # 保留 configure() 给的 HTTP/2（TLS 上协商）。实测同 URL 同 11 路：
-        #   h2 = 98s，强制 1.1 = 148s（1.5 倍差），所以 1.1 不是答案，撤掉。
-        # 真正让 11 条连接变成 1 条的是 multi 的多路复用默认值，已在 run() 里关掉。
+        # 强制 HTTP/1.1：Surge newConcurrentClient 的 ForceAttemptHTTP2:false +
+        # 空 TLSNextProto（downloader.go:222-223，注释 "FORCE HTTP/1.1 for multiple TCP
+        # connections"）。每条分段连接一条独立 TCP，不吃 HTTP/2 的流窗口/单连接队头阻塞。
+        curl.setopt(pycurl.HTTP_VERSION, pycurl.CURL_HTTP_VERSION_1_1)
         curl.setopt(pycurl.LOW_SPEED_LIMIT, self.low_speed_limit)
         curl.setopt(pycurl.LOW_SPEED_TIME, self.low_speed_time)
-        curl.setopt(pycurl.URL, to_ascii(self.url))
+        curl.setopt(pycurl.URL, to_ascii(self.urls[slot.url_idx % len(self.urls)]))
         curl.setopt(pycurl.WRITEFUNCTION, lambda data, s=slot: self._on_body(s, data))
         # 响应头必须自己看：Range 请求回了 200 就不能写正文（见 _on_header）
-        curl_session.prepare(curl, self.url,
+        curl_session.prepare(curl, self.urls[slot.url_idx % len(self.urls)],
                              on_header=lambda line, s=slot: self._on_header(s, line))
         return curl
 
@@ -398,7 +483,7 @@ class Engine:
             except pycurl.error:
                 pass
             self._reap()
-            self._render()
+            self._health_check()
 
             if self.ctrl.done:
                 return
@@ -433,9 +518,12 @@ class Engine:
             spans = _subtract(self.holes(), claimed)
             if not spans:
                 # 没有自由的洞了：空闲连接去偷一条仍在跑的连接的剩余部分。
-                # 依据 Surge internal/strategy/concurrent/worker.go StealWork：
+                # 依据 Surge internal/engine/concurrent/worker.go StealWork：
                 # 否则最后几条大体量区间只有 2~3 条连接在搬，其余 8 条空转。
-                self._steal(slot)
+                # 偷不动（剩余不足 2×min_chunk）就按 Surge worker.go:472-536 HedgeWork：
+                # 拷一份剩余区间让空闲连接换一条新 TCP 和原连接赛跑，谁先写完算谁。
+                if not self._steal(slot):
+                    self._hedge(slot)
                 continue
             spans.sort(key=lambda h: h[1] - h[0], reverse=True)
             start, end = spans[0]
@@ -454,13 +542,47 @@ class Engine:
         if not victims:
             return False
         victim = max(victims, key=lambda s: s.stop_at - s.pos)
-        mid = victim.pos + (((victim.stop_at - victim.pos) // 2) // BLOCK) * BLOCK
-        if mid - victim.pos < self.min_chunk or victim.stop_at - mid < self.min_chunk:
+        # 半分点必须落在 block 边界上：victim 写到 mid、stealer 从 mid 接，
+        # 两边写进同一个未对齐的 16KiB block 时，bitfield 无法判断这个 block
+        # 是否完整（block 是落盘事实的最小单位），所以把切点对齐到 BLOCK。
+        mid = ((victim.pos + (victim.stop_at - victim.pos) // 2) // BLOCK) * BLOCK
+        if mid - victim.pos < self.min_chunk:
+            mid += BLOCK        # 向下取整把 victim 的余量吃掉时，进一个 block
+        if mid <= victim.pos or mid - victim.pos < self.min_chunk \
+                or victim.stop_at - mid < self.min_chunk:
             return False
         tail_end = victim.stop_at
         victim.stop_at = mid          # 它会在 mid 处自行收笔
         self._start(slot, mid, tail_end)
         return True
+
+    def _hedge(self, slot):
+        """空闲连接拷一条在跑任务的剩余区间，换新连接赛跑（Surge worker.go:472-536）。
+
+        与 _steal 不同：剩余区间太小、切一半不够 min_chunk 时 _steal 返 False，
+        没有这一手，先跑完的连接只能空转，尾巴停在单连接速度（"99.3% 93KB/s"）。
+        两边写同一份字节，重复写是无害的（Surge 注释：WriteAt is idempotent），
+        落盘事实仍由 bitfield 判。"""
+        victims = [s for s in self.slots
+                   if s.active and not s.hedged and (s.stop_at - s.pos) > 0]
+        if not victims:
+            return False
+        victim = max(victims, key=lambda s: s.stop_at - s.pos)
+        # 起点必须落在 BLOCK 边界：否则这个复制连接按 marked 推进时无法判定
+        # 第一个半块是否完整（与 _steal / holes 同一条对齐规则）。
+        start = (victim.pos // BLOCK) * BLOCK
+        end = victim.stop_at
+        if end <= start:
+            return False
+        victim.hedged = True
+        slot.force_fresh = True      # 对冲赛跑必须换新 TCP（Surge: "race on a fresh connection"）
+        self._start(slot, start, end)
+        if slot.active:
+            slot.hedged = True     # 复制出来的任务不再被二次 Hedge（Surge SharedMaxOffset 同理）
+            slot.hedge_target = victim.index
+            return True
+        victim.hedged = False
+        return False
 
     # ---------- 一条连接的生死 ----------
 
@@ -477,12 +599,33 @@ class Engine:
         slot.end = end
         slot.stop_at = end      # 可以被 StealWork 调小，见 _steal / _on_body
         slot.pos = start
+        slot.marked = start // BLOCK   # 所有起点都是 block 对齐的（holes / cut / steal）
+        now = time.monotonic()
+        slot.task_start = now
+        slot.window_start = now
+        slot.window_bytes = 0
+        slot.speed = 0.0
+        slot.last_activity = now
+        slot.hedged = False
+        slot.cancelled = False
+        slot.hedge_target = None
+        url = self.urls[slot.url_idx % len(self.urls)]
         curl = slot.curl
+        fresh = bool(slot.force_fresh)
         try:
             curl.setopt(pycurl.RANGE, '%d-%d' % (start, end - 1))
-            curl.setopt(pycurl.URL, to_ascii(self.url))
-            curl_session.prepare(curl, self.url)
+            curl.setopt(pycurl.URL, to_ascii(url))
+            # docs/libcurl/curl_multi_remove_handle.md：从 multi 移除 easy 时不完整的连接
+            # 可能被留在 multi 的连接池里继续复用；被限速的旧连接不换掉，HealthCheck 重试
+            # 只会拿回同一条慢连接。CURLOPT_FRESH_CONNECT 强制新连接；FORBID_REUSE 让它
+            # 这一轮用完即关，不把坏连接塞回池子。
+            if hasattr(pycurl, 'FRESH_CONNECT'):
+                curl.setopt(pycurl.FRESH_CONNECT, 1 if fresh else 0)
+            if hasattr(pycurl, 'FORBID_REUSE'):
+                curl.setopt(pycurl.FORBID_REUSE, 1 if fresh else 0)
+            curl_session.prepare(curl, url)
             self.multi.add_handle(curl)
+            slot.force_fresh = False
         except pycurl.error as exc:
             slot.active = False
             self.failures += 1
@@ -500,7 +643,7 @@ class Engine:
         if not data:
             return 0
         # 被偷走的尾部：只写到 stop_at 为止，然后返回 0 主动中止这次传输。
-        # 依据 Surge internal/strategy/concurrent/worker.go 的 clampWriteToStopAt：
+        # 依据 Surge internal/engine/concurrent/worker.go 的 clampWriteToStopAt：
         # 正在跑的 Range 已经发出去了，收不回来，能改的只有"写到哪里为止"。
         if slot.pos >= slot.stop_at:
             return 0
@@ -509,8 +652,19 @@ class Engine:
             data = data[:room]
         slot.fh.seek(slot.pos)
         slot.fh.write(data)
-        slot.pos += len(data)
-        self.ctrl.mark(slot.pos - len(data), len(data))
+        written = len(data)
+        slot.pos += written
+        slot.window_bytes += written
+        slot.last_activity = time.monotonic()
+        # 只把**完整写满**的 block 标为落盘。按本轮已写入的 [start, pos) 推进；
+        # 连接中途断掉/被偷时当前未写满的 block 不标，下次调度从该 block 起点重来。
+        ctrl = self.ctrl
+        end_block = slot.pos // BLOCK
+        if slot.pos >= self.total:
+            end_block = ctrl.bits
+        while slot.marked < end_block:
+            ctrl.set_block(slot.marked)
+            slot.marked += 1
         return len(data) if slot.pos < slot.stop_at else 0
 
     def _reap(self):
@@ -529,9 +683,13 @@ class Engine:
                 for slot in self.slots:
                     if slot.curl is curl and slot.active:
                         planned = errno == 23 and slot.pos >= slot.stop_at
+                        slot.force_fresh = True
                         self._stop_slot(slot)
                         if planned:
                             break        # 偷走的尾部写满就停，不是失败
+                        self._release_hedge(slot)
+                        # Surge worker.go:117-119：失败重试时轮转到下一个镜像
+                        slot.url_idx = (slot.url_idx + 1) % len(self.urls)
                         self.failures += 1
                         self.reason = _why(errno, item[2] if len(item) > 2 else '')
                         if errno in (33, 34):    # CURLE_RANGE_ERROR / CURLE_HTTP2
@@ -540,21 +698,84 @@ class Engine:
             if not ok and not bad:
                 return
 
-    def _render(self):
-        if self.progress is None:
-            return
+    def _release_hedge(self, slot):
+        """复制连接失败/被取消时，允许空闲连接再次 Hedge 原任务"""
+        tgt = slot.hedge_target
+        slot.hedge_target = None
+        if tgt is not None and 0 <= tgt < len(self.slots):
+            self.slots[tgt].hedged = False
+
+    def _cancel_slow(self, slot, why):
+        """HealthCheck 取消慢/停滞的 worker：停止这次传输、换下一个镜像。
+        
+        已落盘的完整 block 留在 bitfield 里，未完成的部分仍是洞，下一轮 _dispatch
+        会重新认领（Surge health.go:71-97 cancel 后 worker.go:112-140 只重排
+        剩余区间，不消耗 MaxTaskRetries）。"""
+        self._stop_slot(slot)
+        self._release_hedge(slot)
+        slot.cancelled = True
+        slot.force_fresh = True      # 下一轮必须换新连接，不能复用被限速的旧连接
+        slot.url_idx = (slot.url_idx + 1) % len(self.urls)
+
+    def _health_check(self):
+        """每秒一次的 HealthCheck（Surge health.go:11-99 + worker.go:369-386）。
+
+        判据全部来自 Surge：
+        - 每 2 秒滑窗算一次 recentSpeed，EMA 平滑 α=0.3（config.SPEED_SMOOTHING）
+        - 2 秒没收到字节按 GetSpeed 衰减（task.go:54-77）
+        - 任务启动 SLOW_WORKER_GRACE(5s) 内不判慢（health.go:63-66）
+        - 无活动 ≥ StallTimeout(3s) 取消（health.go:68-81）
+        - 速度 >0 且 < mean × SLOW_WORKER_THRESHOLD(0.3) 取消（health.go:83-97）
+        """
         now = time.monotonic()
-        if now - self._last_render < _TICK:
+        if now - self._last_health < 1.0:
             return
-        self._last_render = now
-        done = self.ctrl.done_bytes()
-        if done == self._last_done and done < self.total:
+        self._last_health = now
+        active = [s for s in self.slots if s.active]
+        if not active:
             return
-        self._last_done = done
-        try:
-            self.progress.update(done, self.total)
-        except Exception:
-            pass
+
+        speeds = {}
+        for s in active:
+            elapsed = now - s.window_start
+            if elapsed >= 2.0:
+                recent = s.window_bytes / elapsed
+                if s.speed == 0:
+                    s.speed = recent
+                else:
+                    s.speed = (1 - self.speed_alpha) * s.speed + self.speed_alpha * recent
+                s.window_bytes = 0
+                s.window_start = now
+            spd = s.speed
+            idle = now - (s.last_activity or s.task_start)
+            if s.last_activity and idle > 2.0:
+                spd *= 2.0 / idle          # Surge GetSpeed 的衰减
+            speeds[s.index] = spd
+
+        vals = [v for v in speeds.values() if v > 0]
+        mean = sum(vals) / len(vals) if vals else 0.0
+        # Surge health.go:33-52：活跃速度样本不足 2 个时（尾巴只剩一条连接），
+        # 均值就是它自己，相对慢速永远不触发；改用整单累计速度作基准。
+        if len(vals) < 2:
+            elapsed = now - self._session_start
+            if elapsed > 5.0:
+                gained = max(0, self.ctrl.done_bytes() - self._session_start_done)
+                global_speed = gained / elapsed
+                if global_speed > 0:
+                    mean = global_speed
+
+        for s in active:
+            if not s.active:
+                continue
+            if now - s.task_start < self.slow_grace:
+                continue
+            if s.last_activity and now - s.last_activity >= self.stall_timeout:
+                self._cancel_slow(s, 'stall')
+                continue
+            if mean > 0:
+                spd = speeds.get(s.index, 0.0)
+                if spd > 0 and spd < self.slow_threshold * mean:
+                    self._cancel_slow(s, 'slow')
 
     def _teardown(self):
         for slot in self.slots:
@@ -611,12 +832,20 @@ def _why(errno, msg):
 
 # ---------------- 入口：与 fetch() 的契约 ----------------
 
-def try_segment(url, final, path, progress=None, stop=None):
+def try_segment(url, final, path, progress=None, stop=None, candidates=None, probed=None):
     """返回 Result 表示"这件事我负责到底了"；返回 None 表示"这活不该走分段"，
     调用方回落到单连接。回 None 时保证磁盘上一个字节都没动过。"""
-    from core.download import Result, remote_probe
+    from delivery import claim_target, filename_from_disposition, release_claim, target_for
+    from result import Result
+    from transport.probe import probe_candidates
     from utils.file_handler import FileHandler
 
+    cands = list(dict.fromkeys(u for u in (candidates or [url]) if u))
+    # 单候选保持原来的探测预算（CONNECT_TIMEOUT，无总超时）；多候选才用
+    # Surge ProbeMirrorsWithProxy 的 5 秒并发预算（fetch 已探测过则直接复用）。
+    probe_timeout = 5.0 if len(cands) > 1 else None
+    disposition = None
+    ctype = ''
     ctrl_path = control_path(path)
     resume = False
     total = 0
@@ -628,7 +857,7 @@ def try_segment(url, final, path, progress=None, stop=None):
         if total > 0:
             st = Control(ctrl_path, total)
             if st.done:
-                return _promote(path, final, url, total)
+                return _promote(path, final, url, total, disposition, ctype)
             resume = True
 
     if path.exists() and not resume:
@@ -636,38 +865,66 @@ def try_segment(url, final, path, progress=None, stop=None):
         # 交给 download.py 的单连接续传，从它的 st_size 接着走。
         return None
 
-    dl_url = url
     if not resume:
-        status, total, dl_url = remote_probe(url, 0)
-        if status != 206 or total <= 0:
+        # 并发探测全部候选，每个 5 秒预算（Surge ProbeMirrorsWithProxy）。
+        # 旧路径是顺序 fetch：一个挂死的镜像要烧掉 CONNECT_TIMEOUT=20s，
+        # 三个镜像轮下来光等就 1 分钟，才轮到能用的那个。
+        if probed is None:
+            probed = probe_candidates(cands, timeout=probe_timeout)
+        range_ok = [p for p in probed if p[1] == 206 and p[2] > 0]
+        if not range_ok:
             return None
+        total = range_ok[0][2]
+        meta = range_ok[0][4] if len(range_ok[0]) > 4 else {}
+        disposition = meta.get('content-disposition')
+        ctype = meta.get('content-type', '')
         if total < int(getattr(config, 'SEGMENT_MIN_SIZE', 4 * 1024 * 1024)):
             return None
+        dl_urls = [p[3] or p[0] for p in range_ok]
+    else:
+        # 续传：控制文件只记"哪些字节已落盘"，签名地址/凭证有寿命，
+        # 所以地址每轮重走一次探测（顺便拿跳转后的真实地址），总长仍以本地控制文件为准
+        if probed is None:
+            probed = probe_candidates(cands, timeout=probe_timeout)
+        alive = [p for p in (probed or []) if p[1] in (200, 206)]
+        if alive:
+            meta = alive[0][4] if len(alive[0]) > 4 else {}
+            disposition = meta.get('content-disposition')
+            ctype = meta.get('content-type', '')
+        dl_urls = [p[3] or p[0] for p in alive] or cands
+
+    workers = conn_count(total)
+    if workers <= 1:
+        return None
+
+    claim_lock = None
+    if not resume:
+        # 探测头已到：写第一个字节 / 建 .pcdl 前先定最终名字并原子占位
+        disp = filename_from_disposition(disposition) if disposition else None
+        desired = target_for(final, disp, ctype)
+        final, claim_lock = claim_target(desired)
+        path = final
+        ctrl_path = control_path(path)
         FileHandler.ensure_directory(final)
         for stale in (path, ctrl_path):
             try:
                 os.unlink(stale)
             except OSError:
                 pass
-    else:
-        # 续传：控制文件只记"哪些字节已落盘"，签名地址/凭证有寿命，
-        # 所以地址每轮重走一次探测（顺便拿跳转后的真实地址），总长仍以本地控制文件为准
-        _status, _total, probed = remote_probe(url, 0)
-        if probed:
-            dl_url = probed
+        disposition = None      # target 已经含真名/避让编号，finish 不再改名
 
-    workers = conn_count(total)
-    if workers <= 1:
-        return None
-
-    engine = Engine(dl_url, final, path, total, workers, progress=progress, stop=stop)
-    ok = engine.run()
-    if ok:
-        size = FileHandler.get_file_size(path)
-        if size != total:
-            return Result(False, 'size mismatch %d != %d' % (size, total), False)
-        return _promote(path, final, url, total)
-    return Result(False, engine.reason or 'segment failed', False)
+    try:
+        engine = Engine(dl_urls[0], final, path, total, workers, progress=progress, stop=stop,
+                        urls=dl_urls)
+        ok = engine.run()
+        if ok:
+            size = FileHandler.get_file_size(path)
+            if size != total:
+                return Result(False, 'size mismatch %d != %d' % (size, total), False)
+            return _promote(path, final, url, total, disposition, ctype)
+        return Result(False, engine.reason or 'segment failed', False)
+    finally:
+        release_claim(claim_lock)
 
 
 def conn_count(total):
@@ -682,8 +939,9 @@ def conn_count(total):
     return max(1, min(n, cap, by_size, max(floor, by_size)))
 
 
-def _promote(path, final, url, total=0):
-    from core.download import _finish, Result
+def _promote(path, final, url, total=0, disposition=None, ctype=None):
+    from result import Result
+    from delivery import filename_from_disposition, finish
     from utils.file_handler import FileHandler
     size = FileHandler.get_file_size(path)
     if total and size != total:
@@ -693,5 +951,6 @@ def _promote(path, final, url, total=0):
         os.unlink(ctrl)
     except OSError:
         pass
-    return _finish(path, final, None, url)
+    name = filename_from_disposition(disposition) if disposition else None
+    return finish(path, final, name, url, ctype=ctype)
 
